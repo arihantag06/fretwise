@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ChordSegment } from '../../audio/songAnalysis';
-import { attachToWords, isSynced, parseLyrics, placeChords, shiftLyrics, toLrc } from '../../lyrics/lyrics';
+import { useMemo, useRef, useState } from 'react';
+import { useFollowScroll } from '../../components/scroll';
+import { isSynced, parseLyrics, shiftLyrics, toLrc } from '../../lyrics/lyrics';
 import { setLyrics, useLyrics } from '../../store/lyrics';
 import { LyricsSearch } from './LyricsSearch';
 
@@ -8,35 +8,40 @@ interface Props {
   songKey: string;
   /** Song or video title, used to search for lyrics online. */
   title: string;
-  segments: ChordSegment[];
   duration: number;
   currentTime?: number;
   onSeek?: (t: number) => void;
-  name: (chordKey: string) => string;
 }
 
 const LOOKAHEAD = 0.15;
 
-export function LyricsPanel({ songKey, title, segments, duration, currentTime, onSeek, name }: Props) {
+export function LyricsPanel({ songKey, title, duration, currentTime, onSeek }: Props) {
   const stored = useLyrics(songKey);
   const [editing, setEditing] = useState(false);
   const [searching, setSearching] = useState(false);
   const [draft, setDraft] = useState('');
   const [stamps, setStamps] = useState<number[] | null>(null);
-  const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
 
   const lines = useMemo(() => (stored ? parseLyrics(stored) : []), [stored]);
   const synced = isSynced(lines);
-  const placed = useMemo(() => (synced ? placeChords(lines, segments, duration) : null), [synced, lines, segments, duration]);
   const playing = currentTime !== undefined;
-  const active = placed && playing
-    ? placed.lines.reduce((acc, l, i) => (l.time <= currentTime + LOOKAHEAD ? i : acc), -1)
+  const active = synced && playing
+    ? lines.reduce((acc, l, i) => (l.time! <= currentTime + LOOKAHEAD ? i : acc), -1)
     : -1;
-  const currentSeg = playing ? segments.findIndex((s) => currentTime >= s.start && currentTime < s.end) : -1;
+  const { containerRef, itemRefs, scrollHandlers } = useFollowScroll(stamps ? stamps.length : active);
+  const onSeekRef = useRef(onSeek);
+  onSeekRef.current = onSeek;
 
-  useEffect(() => {
-    if (active > 0) lineRefs.current[active]?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  }, [active]);
+  const syncedLines = useMemo(() => lines.map((line, i) => (
+    <div
+      key={i}
+      ref={(el) => { itemRefs.current[i] = el; }}
+      className={`lyric-line ${i === active ? 'active' : i < active ? 'past' : ''}`}
+      onClick={() => onSeekRef.current?.(line.time!)}
+    >
+      {line.text || '♪'}
+    </div>
+  )), [lines, active, itemRefs]);
 
   const openEditor = () => {
     setDraft(stored ?? '');
@@ -56,8 +61,6 @@ export function LyricsPanel({ songKey, title, segments, duration, currentTime, o
     setLyrics(songKey, toLrc(lines.map((l, i) => ({ ...l, time: next[i] }))));
     setStamps(null);
   };
-
-  const seekTo = (t: number) => onSeek?.(t);
 
   if (searching) {
     return (
@@ -102,9 +105,9 @@ export function LyricsPanel({ songKey, title, segments, duration, currentTime, o
   if (!lines.length) {
     return (
       <div className="card lyrics-empty">
-        <h3>Lyrics with chords</h3>
+        <h3>Lyrics</h3>
         <p className="muted small">
-          Add the song's lyrics to see each chord above the word where it changes, highlighted line by line as the song plays.
+          Add the song's lyrics to follow along line by line as it plays. Synced lyrics also make the chord sheet follow the song.
         </p>
         <div className="btn-row">
           <button className="btn btn-primary" onClick={() => setSearching(true)}>Find lyrics</button>
@@ -122,11 +125,11 @@ export function LyricsPanel({ songKey, title, segments, duration, currentTime, o
           <h3>Syncing line {next + 1} of {lines.length}</h3>
           <button className="btn btn-ghost btn-small" onClick={() => setStamps(null)}>Cancel</button>
         </div>
-        <div className="lyrics-sheet">
+        <div className="scroll-panel lyrics-sheet" ref={containerRef} {...scrollHandlers}>
           {lines.map((l, i) => (
             <div
               key={i}
-              ref={(el) => { lineRefs.current[i] = el; if (i === next) el?.scrollIntoView({ block: 'center', behavior: 'smooth' }); }}
+              ref={(el) => { itemRefs.current[i] = el; }}
               className={`lyric-line ${i === next ? 'active' : i < next ? 'past' : ''}`}
             >
               {l.text || '♪'}
@@ -142,7 +145,7 @@ export function LyricsPanel({ songKey, title, segments, duration, currentTime, o
     );
   }
 
-  if (!placed) {
+  if (!synced) {
     return (
       <div className="card">
         <div className="row-between">
@@ -153,7 +156,7 @@ export function LyricsPanel({ songKey, title, segments, duration, currentTime, o
           These lyrics have no timings yet. Start syncing, play the song, and tap once as each line begins. It takes one listen.
         </p>
         <button className="btn btn-primary" onClick={() => setStamps([])}>Start syncing</button>
-        <div className="lyrics-sheet static">
+        <div className="scroll-panel lyrics-sheet static">
           {lines.map((l, i) => <div key={i} className="lyric-line">{l.text}</div>)}
         </div>
       </div>
@@ -173,42 +176,8 @@ export function LyricsPanel({ songKey, title, segments, duration, currentTime, o
         </div>
       </div>
 
-      <div className={`lyrics-sheet ${playing ? 'playing' : ''}`}>
-        {placed.intro.length > 0 && (
-          <div className="lyrics-intro">
-            <span className="muted small">Intro</span>
-            {placed.intro.map((c) => (
-              <button key={c.index} className={`lyric-chord ${c.index === currentSeg ? 'now' : ''}`} onClick={() => seekTo(segments[c.index].start)}>
-                {name(c.chord)}
-              </button>
-            ))}
-          </div>
-        )}
-        {placed.lines.map((line, i) => (
-          <div
-            key={i}
-            ref={(el) => { lineRefs.current[i] = el; }}
-            className={`lyric-line ${i === active ? 'active' : i < active ? 'past' : ''}`}
-            onClick={() => seekTo(line.time)}
-          >
-            {attachToWords(line.text || '♪', line.chords).map((w, wi) => (
-              <span key={wi} className="word">
-                <span className="word-chords">
-                  {w.chords.map((c) => (
-                    <button
-                      key={c.index}
-                      className={`lyric-chord ${c.index === currentSeg ? 'now' : ''}`}
-                      onClick={(e) => { e.stopPropagation(); seekTo(segments[c.index].start); }}
-                    >
-                      {name(c.chord)}
-                    </button>
-                  ))}
-                </span>
-                <span className="word-text">{w.text}</span>
-              </span>
-            ))}
-          </div>
-        ))}
+      <div className={`scroll-panel lyrics-sheet ${playing ? 'playing' : ''}`} ref={containerRef} {...scrollHandlers}>
+        {syncedLines}
       </div>
     </div>
   );

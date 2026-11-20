@@ -1,20 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { BASS_RANGE, chromaFromSpectrum, matchChords } from '../../audio/chroma';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { magnitudesFromDb } from '../../audio/chroma';
+import { Icon } from '../../components/Icon';
 import { getAudioContext } from '../../audio/context';
-import {
-  type ChordSegment, type Vocabulary, diatonicPrior, summarize, vocabularyChords,
-} from '../../audio/songAnalysis';
-import { chordKey } from '../../music/theory';
+import { LiveChordTracker } from '../../audio/liveChords';
+import { type ChordSegment, type Vocabulary, summarize, vocabularyChords } from '../../audio/songAnalysis';
 import { type SongSource, saveSong } from '../../store/songs';
 import { usePracticeTimer } from '../../store/practice';
 import { ResultView } from './ResultView';
+import { ResultSlot } from './resultSlot';
 
 const FFT_SIZE = 16384;
 const TICK_MS = 100;
-const STABLE_TICKS = 3;
-const MIN_SCORE = 0.8;
-const SILENCE_SECONDS = 1.5;
-const KEY_PRIOR_AFTER_SECONDS = 20;
+/** Re-decode the chords twice a second; decoding a whole song takes a few milliseconds. */
+const DECODE_EVERY_TICKS = 5;
 
 export type LiveInput = 'current-tab' | 'other-tab' | 'mic';
 
@@ -35,6 +33,8 @@ interface Props {
   onSeek?: (t: number) => void;
   initialSegments?: ChordSegment[];
   durationHint?: number;
+  /** Extra controls shown beside the listen button. */
+  controls?: ReactNode;
 }
 
 interface Session {
@@ -45,10 +45,8 @@ interface Session {
   startedAt: number;
   freq: Float32Array<ArrayBuffer>;
   wave: Float32Array<ArrayBuffer>;
-  smoothed: number[];
-  bass: number[];
-  candidate: { key: string; ticks: number };
-  silentSince: number | null;
+  tracker: LiveChordTracker;
+  ticks: number;
 }
 
 async function openStream(input: LiveInput): Promise<MediaStream> {
@@ -88,25 +86,13 @@ export function LiveAnalyzer(props: Props) {
 
   const candidates = useMemo(() => vocabularyChords(vocabulary), [vocabulary]);
   const session = useRef<Session | null>(null);
-  const live = useRef({ candidates, clock, paused, prior: undefined as number[] | undefined, segments, elapsed: 0 });
+  const live = useRef({ candidates, clock, paused, segments, elapsed: 0 });
   live.current.candidates = candidates;
   live.current.clock = clock;
   live.current.paused = paused;
   live.current.segments = segments;
 
   usePracticeTimer('songchords', listening && !paused, () => ({ detail: name }));
-
-  const commit = (chord: string | null, at: number) => {
-    setSegments((prev) => {
-      let list = prev;
-      if (list.length && at < list[list.length - 1].start - 0.5) list = list.filter((s) => s.start < at);
-      const last = list[list.length - 1];
-      if (last ? last.chord === chord : chord === null) return list === prev ? prev : list;
-      const start = Math.max(at, last?.start ?? 0);
-      const closed = last ? [...list.slice(0, -1), { ...last, end: start }] : [];
-      return [...closed, { start, end: start, chord }];
-    });
-  };
 
   const tick = () => {
     const s = session.current;
@@ -116,30 +102,15 @@ export function LiveAnalyzer(props: Props) {
     setElapsed(now);
 
     s.analyser.getFloatTimeDomainData(s.wave);
-    let rms = 0;
-    for (let i = 0; i < s.wave.length; i++) rms += s.wave[i] * s.wave[i];
-    if (Math.sqrt(rms / s.wave.length) < 0.004) {
-      s.silentSince ??= now;
-      if (now - s.silentSince > SILENCE_SECONDS) commit(null, s.silentSince);
-      return;
-    }
-    s.silentSince = null;
-
-    const sr = s.analyser.context.sampleRate;
+    let power = 0;
+    for (let i = 0; i < s.wave.length; i++) power += s.wave[i] * s.wave[i];
     s.analyser.getFloatFrequencyData(s.freq);
-    const frame = chromaFromSpectrum(s.freq, sr, FFT_SIZE);
-    const bassFrame = chromaFromSpectrum(s.freq, sr, FFT_SIZE, BASS_RANGE[0], BASS_RANGE[1]);
-    s.smoothed = s.smoothed.map((c, i) => c * 0.5 + frame[i] * 0.5);
-    s.bass = s.bass.map((c, i) => c * 0.5 + bassFrame[i] * 0.5);
-    const bassMax = Math.max(...s.bass);
-    const bass = bassMax > 0 ? s.bass.map((b) => b / bassMax) : undefined;
-
-    const top = matchChords(s.smoothed, 1, live.current.candidates, bass, live.current.prior)[0];
-    if (!top || top.score < MIN_SCORE) return;
-
-    const key = chordKey(top.chord);
-    s.candidate = s.candidate.key === key ? { key, ticks: s.candidate.ticks + 1 } : { key, ticks: 1 };
-    if (s.candidate.ticks >= STABLE_TICKS) commit(key, now - (STABLE_TICKS * TICK_MS) / 1000);
+    const sr = s.analyser.context.sampleRate;
+    const { mag, max } = magnitudesFromDb(s.freq);
+    s.tracker.candidates = live.current.candidates;
+    // The analyser window ends now, so its centre is half a window ago.
+    s.tracker.push(now - FFT_SIZE / 2 / sr, mag, max, Math.sqrt(power / s.wave.length), sr, FFT_SIZE);
+    if (++s.ticks % DECODE_EVERY_TICKS === 0) setSegments(s.tracker.segments());
   };
 
   const stop = (save = true) => {
@@ -150,7 +121,8 @@ export function LiveAnalyzer(props: Props) {
     s.stream.getTracks().forEach((t) => t.stop());
     session.current = null;
     setListening(false);
-    const final = closeSegments(live.current.segments, live.current.elapsed);
+    const final = closeSegments(s.tracker.segments(), live.current.elapsed);
+    setSegments(final);
     const length = Math.max(live.current.elapsed, durationHint ?? 0);
     if (save && length > 10 && final.some((x) => x.chord)) {
       saveSong({ name, source, vocabulary, ref: songRef, analysis: { duration: length, segments: final, ...summarize(final) } });
@@ -178,10 +150,8 @@ export function LiveAnalyzer(props: Props) {
         startedAt: performance.now(),
         freq: new Float32Array(analyser.frequencyBinCount),
         wave: new Float32Array(4096),
-        smoothed: new Array(12).fill(0),
-        bass: new Array(12).fill(0),
-        candidate: { key: '', ticks: 0 },
-        silentSince: null,
+        tracker: new LiveChordTracker(live.current.candidates, clock ? live.current.segments : []),
+        ticks: 0,
       };
       setListening(true);
     } catch (e) {
@@ -200,11 +170,9 @@ export function LiveAnalyzer(props: Props) {
   useEffect(() => () => stop(false), []);
 
   const shown = closeSegments(segments, listening ? elapsed : 0);
-  const summary = summarize(shown);
+  // Recomputed when the chords change (twice a second at most), not on every playback frame.
+  const summary = useMemo(() => summarize(segments), [segments]);
   const length = Math.max(elapsed, durationHint ?? 0, shown[shown.length - 1]?.end ?? 0);
-  live.current.prior = length > KEY_PRIOR_AFTER_SECONDS && summary.chordTimes.length >= 3
-    ? diatonicPrior(summary.key, candidates)
-    : undefined;
 
   const currentTime = props.currentTime ?? (listening ? elapsed - 0.001 : undefined);
 
@@ -213,23 +181,30 @@ export function LiveAnalyzer(props: Props) {
       <div className="btn-row">
         {listening
           ? <button className="btn btn-ghost" onClick={() => stop()}>Stop listening</button>
-          : <button className="btn btn-primary" onClick={start}>{segments.length && clock ? 'Listen again to improve' : 'Start listening'}</button>}
+          : segments.length && clock
+            ? <button className="btn btn-primary" onClick={start} title="Listen again to improve the chords">Listen again</button>
+            : <button className="btn btn-primary" onClick={start}>Start listening</button>}
         {!listening && segments.length > 0 && (
-          <button className="btn btn-ghost" onClick={() => setSegments([])}>Clear chords</button>
+          <button className="icon-btn row-icon" onClick={() => setSegments([])} aria-label="Clear chords" title="Clear chords">
+            <Icon name="trash" size={18} />
+          </button>
         )}
+        {props.controls}
       </div>
       {listening && paused && <p className="muted small">Listening. Press play on the video.</p>}
       {error && <p className="error">{error}</p>}
       {(listening || segments.length > 0 || clock) && (
-        <ResultView
-          title={name}
-          lyricsKey={lyricsKey}
-          analysis={{ duration: length, segments: shown, ...summary }}
-          transpose={transpose}
-          currentTime={currentTime}
-          onSeek={onSeek}
-          followEnd={listening && !clock}
-        />
+        <ResultSlot>
+          <ResultView
+            title={name}
+            lyricsKey={lyricsKey}
+            analysis={{ duration: length, segments: shown, ...summary }}
+            transpose={transpose}
+            currentTime={currentTime}
+            onSeek={onSeek}
+            followEnd={listening && !clock}
+          />
+        </ResultSlot>
       )}
     </>
   );

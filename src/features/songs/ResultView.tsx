@@ -1,11 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { ChordDiagram } from '../../components/ChordDiagram';
+import { useFollowScroll } from '../../components/scroll';
 import { strum } from '../../audio/synth';
 import type { ChordSegment, SongAnalysis } from '../../audio/songAnalysis';
 import {
-  chordFromKey, chordName, keySpelling, mod12, pcName, transposeChord, voicingMidi, voicingsFor,
+  type Spelling, chordFromKey, chordName, keySpelling, mod12, pcName, transposeChord, voicingMidi, voicingsFor,
 } from '../../music/theory';
+import { useChordSheet } from '../../store/chordSheets';
 import { useLyrics } from '../../store/lyrics';
+import { ChordSheetPanel } from './ChordSheetPanel';
 import { LyricsPanel } from './LyricsPanel';
 
 interface Props {
@@ -36,8 +39,8 @@ export function ResultView({ title, analysis, transpose, lyricsKey, currentTime,
   const [copied, setCopied] = useState(false);
   const songKey = lyricsKey ?? title;
   const hasLyrics = Boolean(useLyrics(songKey));
-  const [view, setView] = useState<'lyrics' | 'chart'>(hasLyrics ? 'lyrics' : 'chart');
-  const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const hasSheet = Boolean(useChordSheet(songKey));
+  const [view, setView] = useState<'sheet' | 'lyrics' | 'chart'>(hasSheet ? 'sheet' : hasLyrics ? 'lyrics' : 'chart');
   const { segments, key, progression, chordTimes, duration } = analysis;
   const playing = currentTime !== undefined;
 
@@ -71,12 +74,7 @@ export function ResultView({ title, analysis, transpose, lyricsKey, currentTime,
   }
   const activeLine = playing ? lines.reduce((acc, l, i) => (l.start <= currentTime ? i : acc), -1) : -1;
   const upcoming = stripPos + 1 < chordSegments.length ? chordSegments[stripPos + 1].seg : undefined;
-
-  useEffect(() => {
-    if (view !== 'chart') return;
-    const target = followEnd ? lineRefs.current[lines.length - 1] : activeLine > 0 ? lineRefs.current[activeLine] : null;
-    target?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  }, [activeLine, followEnd, lines.length, view]);
+  const chart = useFollowScroll(view !== 'chart' ? -1 : followEnd ? lines.length - 1 : activeLine);
 
   const copySheet = async () => {
     const body = lines.map((l) => `${fmtTime(l.start).padStart(5)}  ${l.items.map((x) => name(x.seg.chord).padEnd(6)).join(' ')}`.trimEnd());
@@ -93,7 +91,7 @@ export function ResultView({ title, analysis, transpose, lyricsKey, currentTime,
 
   return (
     <div className="result">
-      {playing && chordSegments.length > 0 && (
+      {playing && currentTime > 0 && chordSegments.length > 0 && (
         <>
           <div className="chord-strip" aria-label="Chords around the current position">
             {strip.map((item, i) => {
@@ -119,7 +117,7 @@ export function ResultView({ title, analysis, transpose, lyricsKey, currentTime,
         </>
       )}
 
-      {chordTimes.length > 0 && <div className="card">
+      {chordTimes.length > 0 && <div className="card song-summary">
         <div className="song-title">
           <h3>{title}</h3>
         </div>
@@ -144,73 +142,79 @@ export function ResultView({ title, analysis, transpose, lyricsKey, currentTime,
       </div>}
 
       <div className="segmented view-toggle">
-        <button className={view === 'lyrics' ? 'active' : ''} onClick={() => setView('lyrics')}>Lyrics &amp; chords</button>
-        <button className={view === 'chart' ? 'active' : ''} onClick={() => setView('chart')}>Chord chart</button>
+        <button className={view === 'sheet' ? 'active' : ''} onClick={() => setView('sheet')}>Chords &amp; lyrics</button>
+        <button className={view === 'lyrics' ? 'active' : ''} onClick={() => setView('lyrics')}>Lyrics</button>
+        <button className={view === 'chart' ? 'active' : ''} onClick={() => setView('chart')}>Detected chords</button>
       </div>
 
-      {view === 'lyrics' && (
-        <LyricsPanel
-          songKey={songKey}
-          title={title}
-          segments={segments}
-          duration={duration}
-          currentTime={currentTime}
-          onSeek={onSeek}
-          name={(k) => name(k)}
-        />
-      )}
+      <div className="result-panel">
+        {view === 'sheet' && (
+          <ChordSheetPanel songKey={songKey} title={title} transpose={transpose} currentTime={currentTime} onSeek={onSeek} />
+        )}
 
-      {view === 'chart' && lines.length === 0 && (
-        <p className="muted small">No chords yet. They'll appear here as soon as the song is analysed.</p>
-      )}
+        {view === 'lyrics' && (
+          <LyricsPanel songKey={songKey} title={title} duration={duration} currentTime={currentTime} onSeek={onSeek} />
+        )}
 
-      {view === 'chart' && lines.length > 0 && (
-        <div className="card">
-          <h3>Chord chart</h3>
-          <div className={`chord-lines ${playing ? 'playing' : ''}`}>
-            {lines.map((line, li) => (
-              <div
-                key={li}
-                ref={(el) => { lineRefs.current[li] = el; }}
-                className={`chord-line ${li === activeLine ? 'active' : ''}`}
-              >
-                <span className="line-time">{fmtTime(line.start)}</span>
-                <div className="line-chords">
-                  {line.items.map(({ seg, index }) => (
-                    <button
-                      key={index}
-                      className={`chord-pill ${index === current ? 'now' : ''}`}
-                      onClick={() => onSeek?.(seg.start)}
-                      disabled={!onSeek}
-                    >
-                      {name(seg.chord)}
-                    </button>
-                  ))}
+        {view === 'chart' && lines.length === 0 && (
+          <p className="muted small">No chords yet. They'll appear here as soon as the song is analysed.</p>
+        )}
+
+        {view === 'chart' && lines.length > 0 && (
+          <div className="card">
+            <ChordTiles chordTimes={chordTimes} transpose={transpose} spelling={spelling} duration={duration} />
+            <div className={`scroll-panel chord-lines ${playing ? 'playing' : ''}`} ref={chart.containerRef} {...chart.scrollHandlers}>
+              {lines.map((line, li) => (
+                <div
+                  key={li}
+                  ref={(el) => { chart.itemRefs.current[li] = el; }}
+                  className={`chord-line ${li === activeLine ? 'active' : ''}`}
+                >
+                  <span className="line-time">{fmtTime(line.start)}</span>
+                  <div className="line-chords">
+                    {line.items.map(({ seg, index }) => (
+                      <button
+                        key={index}
+                        className={`chord-pill ${index === current ? 'now' : ''}`}
+                        onClick={() => onSeek?.(seg.start)}
+                        disabled={!onSeek}
+                      >
+                        {name(seg.chord)}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            ))}
+              ))}
+            </div>
           </div>
-        </div>
-      )}
-
-      {chordTimes.length > 0 && (
-        <div className="card">
-          <h3>Chords in this song</h3>
-          <div className="voicing-grid">
-            {chordTimes.map(({ chord, seconds }) => {
-              const c = transposed(chord);
-              const voicing = voicingsFor(c)[0];
-              return (
-                <button key={chord} className="card voicing-card chord-tile" onClick={() => strum(voicingMidi(voicing))}>
-                  <div className="chord-title small-title">{chordName(c, spelling)}</div>
-                  <ChordDiagram voicing={voicing} width={100} />
-                  <span className="muted small">{Math.round((seconds / Math.max(1, duration)) * 100)}% · tap to hear</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }
+
+interface TilesProps {
+  chordTimes: SongAnalysis['chordTimes'];
+  transpose: number;
+  spelling: Spelling;
+  duration: number;
+}
+
+/** A row of diagrams for every detected chord, most used first. Memoised so playback doesn't redraw them each frame. */
+const ChordTiles = memo(function ChordTiles({ chordTimes, transpose, spelling, duration }: TilesProps) {
+  return (
+    <div className="chord-tiles" aria-label="Chords in this song">
+      {chordTimes.map(({ chord, seconds }) => {
+        const c = transposeChord(chordFromKey(chord), transpose);
+        const voicing = voicingsFor(c)[0];
+        return (
+          <button key={chord} className="chord-tile" onClick={() => strum(voicingMidi(voicing))} title="Tap to hear">
+            <span className="chord-tile-name">{chordName(c, spelling)}</span>
+            <ChordDiagram voicing={voicing} width={60} />
+            <span className="muted small">{Math.round((seconds / Math.max(1, duration)) * 100)}%</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+});

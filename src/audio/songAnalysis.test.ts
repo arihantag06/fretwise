@@ -59,13 +59,18 @@ describe('analyzeSamples', () => {
 });
 
 describe('diatonicPrior', () => {
-  it('favours chords in C minor and penalises ones outside it', () => {
-    const candidates = ['Cm', 'G#', 'A#', 'Gm', 'G', 'Dm'].map(find);
+  it('favours chords in C minor, including the borrowed major V and IV', () => {
+    const candidates = ['Cm', 'G#', 'A#', 'Gm', 'G', 'F', 'Dm', 'E', 'C#'].map(find);
     const prior = diatonicPrior({ root: 0, mode: 'minor' }, candidates);
-    expect(prior.slice(0, 4).every((p) => p === prior[0] && p > 0)).toBe(true);
-    expect(prior[4]).toBeGreaterThan(0);
-    expect(prior[4]).toBeLessThan(prior[0]);
-    expect(prior[5]).toBe(0);
+    expect(prior.slice(0, 7).every((p) => p === prior[0] && p > 0)).toBe(true);
+    expect(prior.slice(7)).toEqual([0, 0]);
+  });
+
+  it('gives nothing to chords outside a major key', () => {
+    const prior = diatonicPrior({ root: 0, mode: 'major' }, ['C', 'Am', 'E', 'D#'].map(find));
+    expect(prior[0]).toBeGreaterThan(0);
+    expect(prior[1]).toBe(prior[0]);
+    expect(prior.slice(2)).toEqual([0, 0]);
   });
 });
 
@@ -82,6 +87,18 @@ describe('cleanSegments', () => {
 describe('mainProgression', () => {
   it('finds the repeating four-chord loop', () => {
     const seq = ['x', 'a', 'b', 'c', 'd', 'a', 'b', 'c', 'd', 'a', 'b', 'c', 'd', 'y'];
+    const segments = seq.map((chord, i) => ({ start: i, end: i + 1, chord }));
+    expect(mainProgression(segments)).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('finds an eight-chord loop like Hotel California', () => {
+    const loop = ['Bm', 'F#', 'A', 'E', 'G', 'D', 'Em', 'F#'];
+    const segments = [...loop, ...loop, ...loop, 'Bm'].map((chord, i) => ({ start: i, end: i + 1, chord }));
+    expect(mainProgression(segments)).toEqual(loop);
+  });
+
+  it('keeps a short loop rather than the same loop played twice', () => {
+    const seq = Array.from({ length: 24 }, (_, i) => 'abcd'[i % 4]);
     const segments = seq.map((chord, i) => ({ start: i, end: i + 1, chord }));
     expect(mainProgression(segments)).toEqual(['a', 'b', 'c', 'd']);
   });

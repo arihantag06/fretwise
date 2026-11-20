@@ -6,7 +6,9 @@ import {
 import { useAnimationFrame } from '../../audio/useMicrophone';
 import { saveSong } from '../../store/songs';
 import { usePracticeTimer } from '../../store/practice';
+import { MiniPlayer } from './MiniPlayer';
 import { ResultView } from './ResultView';
+import { ResultSlot } from './resultSlot';
 
 const MAX_MINUTES = 15;
 
@@ -31,6 +33,7 @@ export function FileAnalyzer({ vocabulary, transpose }: { vocabulary: Vocabulary
   const [analysis, setAnalysis] = useState<SongAnalysis | null>(null);
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [duration, setDuration] = useState(0);
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const samplesRef = useRef<Float32Array | null>(null);
@@ -69,6 +72,7 @@ export function FileAnalyzer({ vocabulary, transpose }: { vocabulary: Vocabulary
     setAnalysis(null);
     setError(null);
     setTime(0);
+    setDuration(0);
     setStatus('decoding');
     try {
       samplesRef.current = await decodeForAnalysis(f);
@@ -97,6 +101,14 @@ export function FileAnalyzer({ vocabulary, transpose }: { vocabulary: Vocabulary
     setTime(t);
     if (audio.paused) void audio.play();
   };
+  const scrub = (t: number) => {
+    if (audioRef.current) audioRef.current.currentTime = t;
+    setTime(t);
+  };
+  const toggle = () => {
+    const audio = audioRef.current;
+    if (audio) void (audio.paused ? audio.play() : audio.pause());
+  };
 
   return (
     <>
@@ -121,8 +133,7 @@ export function FileAnalyzer({ vocabulary, transpose }: { vocabulary: Vocabulary
         <audio
           ref={audioRef}
           src={file.url}
-          controls
-          className="audio-player"
+          onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
           onEnded={() => setPlaying(false)}
@@ -131,7 +142,21 @@ export function FileAnalyzer({ vocabulary, transpose }: { vocabulary: Vocabulary
       )}
 
       {analysis && status === 'done' && (
-        <ResultView title={nameRef.current} analysis={analysis} transpose={transpose} currentTime={time} onSeek={seek} />
+        <ResultSlot>
+          <ResultView title={nameRef.current} analysis={analysis} transpose={transpose} currentTime={time} onSeek={seek} />
+        </ResultSlot>
+      )}
+
+      {file && (
+        <MiniPlayer
+          title={nameRef.current}
+          fallbackSubtitle="Your file"
+          playing={playing}
+          time={time}
+          duration={duration}
+          onToggle={toggle}
+          onScrub={scrub}
+        />
       )}
     </>
   );

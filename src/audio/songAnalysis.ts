@@ -1,4 +1,4 @@
-import { BASS_RANGE, chordScores, chromaFromMagnitudes } from './chroma';
+import { BASS_RANGE, PEAK_FLOOR, chordScores, chromaFromMagnitudes, tuningEvidence, tuningFromEvidence } from './chroma';
 import { ALL_CHORDS, type Chord, chordFromKey, chordKey, chordPitchClasses, mod12 } from '../music/theory';
 
 /** Songs are resampled to this rate before analysis; chords live well below its 5.5 kHz Nyquist. */
@@ -104,7 +104,6 @@ export function chromagram(samples: Float32Array, sampleRate: number, onProgress
   const re = new Float64Array(FFT_SIZE);
   const im = new Float64Array(FFT_SIZE);
   const mag = new Float32Array(FFT_SIZE / 2);
-  const binHz = sampleRate / FFT_SIZE;
 
   const spectrum = (frame: number) => {
     const offset = frame * HOP;
@@ -128,24 +127,19 @@ export function chromagram(samples: Float32Array, sampleRate: number, onProgress
   let sx = 0;
   let sy = 0;
   for (let f = 0; f < frameCount; f += TUNING_FRAME_STRIDE) {
-    const { max } = spectrum(f);
-    for (let k = Math.ceil(70 / binHz); k < Math.min(mag.length - 1, 1800 / binHz); k++) {
-      if (mag[k] < max * 0.1 || mag[k] < mag[k - 1] || mag[k] < mag[k + 1]) continue;
-      const midi = 69 + 12 * Math.log2((k * binHz) / 440);
-      const angle = 2 * Math.PI * (midi - Math.round(midi));
-      sx += mag[k] * Math.cos(angle);
-      sy += mag[k] * Math.sin(angle);
-    }
+    const [x, y] = tuningEvidence(mag, sampleRate, FFT_SIZE, spectrum(f).max);
+    sx += x;
+    sy += y;
   }
-  const tuning = sx === 0 && sy === 0 ? 0 : Math.atan2(sy, sx) / (2 * Math.PI);
+  const tuning = tuningFromEvidence(sx, sy);
 
   const frames: number[][] = [];
   const bass: number[][] = [];
   const energy: number[] = [];
   for (let f = 0; f < frameCount; f++) {
     const { max, rms } = spectrum(f);
-    frames.push(chromaFromMagnitudes(mag, sampleRate, FFT_SIZE, max * 0.02, tuning));
-    bass.push(chromaFromMagnitudes(mag, sampleRate, FFT_SIZE, max * 0.02, tuning, BASS_RANGE[0], BASS_RANGE[1]));
+    frames.push(chromaFromMagnitudes(mag, sampleRate, FFT_SIZE, max * PEAK_FLOOR, tuning));
+    bass.push(chromaFromMagnitudes(mag, sampleRate, FFT_SIZE, max * PEAK_FLOOR, tuning, BASS_RANGE[0], BASS_RANGE[1]));
     energy.push(rms);
     if (onProgress && f % 100 === 0) onProgress(0.9 * (f / frameCount));
   }
@@ -270,22 +264,42 @@ export function estimateKey(chromaSum: number[]): SongKey {
   return { root: best.root, mode: best.mode };
 }
 
-/** The most repeated run of four chord changes, which is usually the song's main loop. */
+const MIN_LOOP = 2;
+const MAX_LOOP = 8;
+
+const isRepeat = (gram: string[]) =>
+  gram.some((_, d) => d > 0 && gram.length % d === 0 && gram.every((c, i) => c === gram[i % d]));
+
+/**
+ * The song's main loop: the run of 2–8 chord changes whose non-overlapping repeats cover the most
+ * of the song. Shorter loops win ties, and a run that is just a shorter loop played twice is skipped.
+ */
 export function mainProgression(segments: ChordSegment[]): string[] {
   const seq = segments
     .map((s) => s.chord)
     .filter((c): c is string => c !== null)
     .filter((c, i, arr) => i === 0 || c !== arr[i - 1]);
   if (seq.length <= 4) return seq;
-  const counts = new Map<string, number>();
-  let best = '';
-  for (let i = 0; i + 4 <= seq.length; i++) {
-    const gram = seq.slice(i, i + 4).join('|');
-    const n = (counts.get(gram) ?? 0) + 1;
-    counts.set(gram, n);
-    if (!best || n > counts.get(best)!) best = gram;
+  let best: string[] = seq.slice(0, 4);
+  let bestCoverage = 0;
+  for (let len = MIN_LOOP; len <= MAX_LOOP; len++) {
+    const runs = new Map<string, { count: number; nextFree: number }>();
+    for (let i = 0; i + len <= seq.length; i++) {
+      const gram = seq.slice(i, i + len);
+      if (isRepeat(gram)) continue;
+      const key = gram.join('|');
+      const run = runs.get(key) ?? { count: 0, nextFree: 0 };
+      if (i < run.nextFree) continue;
+      run.count++;
+      run.nextFree = i + len;
+      runs.set(key, run);
+      if (run.count >= 2 && run.count * len > bestCoverage) {
+        bestCoverage = run.count * len;
+        best = gram;
+      }
+    }
   }
-  return best.split('|');
+  return best;
 }
 
 /** Key is estimated from the detected chords' notes, weighted by duration with extra weight on roots. */
@@ -309,17 +323,16 @@ const MAJOR_SCALE = [0, 2, 4, 5, 7, 9, 11];
 const NATURAL_MINOR_SCALE = [0, 2, 3, 5, 7, 8, 10];
 
 /**
- * Score bonus per candidate for fitting the key. In minor keys, chords that only need the raised
- * leading tone (the major V) get a smaller bonus.
+ * Score bonus per candidate for fitting the key. In minor keys, chords that need just the raised
+ * 6th or 7th also count, as songs freely borrow them: the major V (F# in B minor) and the major IV
+ * (E in B minor) are as common as their natural-minor versions.
  */
 export function diatonicPrior(key: SongKey, candidates: Chord[], weight = 0.05): number[] {
   const scale = new Set((key.mode === 'major' ? MAJOR_SCALE : NATURAL_MINOR_SCALE).map((i) => mod12(key.root + i)));
-  const leadingTone = mod12(key.root + 11);
+  const raised = key.mode === 'minor' ? [mod12(key.root + 9), mod12(key.root + 11)] : [];
   return candidates.map((c) => {
     const outside = chordPitchClasses(c).filter((pc) => !scale.has(pc));
-    if (!outside.length) return weight;
-    if (key.mode === 'minor' && outside.length === 1 && outside[0] === leadingTone) return weight * 0.4;
-    return 0;
+    return outside.length === 0 || (outside.length === 1 && raised.includes(outside[0])) ? weight : 0;
   });
 }
 
@@ -329,29 +342,40 @@ export function analyzeSamples(
   const duration = samples.length / sampleRate;
   const { frames, bass, energy } = chromagram(samples, sampleRate, onProgress);
   const candidates = vocabularyChords(vocabulary);
-  const smoothed = smooth(frames, SMOOTH_FRAMES);
-  const smoothedBass = smooth(bass, SMOOTH_FRAMES);
-
   const hopSeconds = HOP / sampleRate;
   const centre = (FFT_SIZE - HOP) / 2 / sampleRate;
-  const toSegments = (path: number[]) => {
-    const raw: ChordSegment[] = [];
-    path.forEach((state, t) => {
-      const chord = state < candidates.length ? chordKey(candidates[state]) : null;
-      const start = t === 0 ? 0 : t * hopSeconds + centre;
-      const last = raw[raw.length - 1];
-      if (last && last.chord === chord) return;
-      if (last) last.end = start;
-      raw.push({ start, end: duration, chord });
-    });
-    return cleanSegments(raw);
-  };
+  const input = { chroma: frames, bass, energy, times: frames.map((_, t) => (t === 0 ? 0 : t * hopSeconds + centre)), end: duration };
 
   // First pass finds the key; the second re-decodes preferring chords that belong to it.
-  const draft = toSegments(decode(smoothed, smoothedBass, energy, candidates));
+  const draft = decodeSegments(input, candidates);
   const prior = diatonicPrior(summarize(draft).key, candidates);
   onProgress?.(0.95);
-  const segments = toSegments(decode(smoothed, smoothedBass, energy, candidates, prior));
+  const segments = decodeSegments(input, candidates, prior);
   onProgress?.(1);
   return { duration, segments, ...summarize(segments) };
+}
+
+export interface ChromaFrames {
+  chroma: number[][];
+  bass: number[][];
+  energy: number[];
+  /** Start time of each frame in seconds. */
+  times: number[];
+  /** When the last frame ends. */
+  end: number;
+}
+
+/** Smooths chroma frames, decodes them into the most likely chord sequence and tidies it into segments. */
+export function decodeSegments(input: ChromaFrames, candidates: Chord[], prior?: number[]): ChordSegment[] {
+  const path = decode(smooth(input.chroma, SMOOTH_FRAMES), smooth(input.bass, SMOOTH_FRAMES), input.energy, candidates, prior);
+  const raw: ChordSegment[] = [];
+  path.forEach((state, t) => {
+    const chord = state < candidates.length ? chordKey(candidates[state]) : null;
+    const start = input.times[t];
+    const last = raw[raw.length - 1];
+    if (last && last.chord === chord) return;
+    if (last) last.end = start;
+    raw.push({ start, end: input.end, chord });
+  });
+  return cleanSegments(raw);
 }

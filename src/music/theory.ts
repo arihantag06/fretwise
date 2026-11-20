@@ -68,6 +68,35 @@ export const chordFromKey = (key: string): Chord => {
   return { root: mod12(Number(root)), quality: qualityById(q) };
 };
 export const chordPitchClasses = (c: Chord) => c.quality.intervals.map((i) => mod12(c.root + i));
+
+const LETTER_PC: Record<string, number> = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+const notePc = (letter: string, accidental: string) => mod12(LETTER_PC[letter] + (accidental === '#' ? 1 : accidental === 'b' ? -1 : 0));
+
+/** Written chord suffixes mapped to the nearest quality this app can voice, checked in order. */
+const SUFFIX_QUALITIES: [RegExp, string][] = [
+  [/^(maj|M|Δ)(7|9|11|13)/, 'maj7'],
+  [/^(m|min|-)(7|9|11|13)(?!b5)/, 'm7'],
+  [/^(dim|°|o|m7b5|ø)/, 'dim'],
+  [/^(aug|\+)/, 'aug'],
+  [/^(7|9|11|13)?sus2/, 'sus2'],
+  [/^(7|9|11|13)?sus4?/, 'sus4'],
+  [/^(7|9|11|13)/, '7'],
+  [/^(m|min|-)(?!aj)/, 'min'],
+];
+
+/**
+ * Reads a written chord name such as "F#m7", "Cadd9" or "D/F#". Extensions this app has no voicing
+ * for fall back to the closest chord (add9 → major, m9 → m7). Returns null for anything else.
+ */
+export function chordFromName(name: string): { chord: Chord; bass?: number } | null {
+  const m = /^([A-G])([#b]?)([^/]*)(?:\/([A-G])([#b]?))?$/.exec(name.trim());
+  if (!m) return null;
+  const quality = SUFFIX_QUALITIES.find(([re]) => re.test(m[3]))?.[1] ?? 'maj';
+  return {
+    chord: { root: notePc(m[1], m[2]), quality: qualityById(quality) },
+    bass: m[4] ? notePc(m[4], m[5]) : undefined,
+  };
+}
 export const transposeChord = (c: Chord, semitones: number): Chord => ({ ...c, root: mod12(c.root + semitones) });
 
 /** Fret per string, lowest string first. -1 means the string is not played. */

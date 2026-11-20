@@ -1,3 +1,4 @@
+import { Dropdown } from '../components/Dropdown';
 import {
   FEATURE_LABELS, type Feature, currentStreak, dayKey, formatDuration, resetPractice,
   secondsByDay, setDailyGoal, usePractice,
@@ -39,93 +40,98 @@ export function Progress() {
         <p className="muted">Practice time is recorded automatically while you use each tool.</p>
       </header>
 
-      <div className="card goal-card">
-        <svg viewBox="0 0 120 120" className="goal-ring" aria-hidden>
-          <circle cx="60" cy="60" r="52" className="ring-track" />
-          <circle
-            cx="60" cy="60" r="52" className="ring-fill"
-            strokeDasharray={ring} strokeDashoffset={ring * (1 - goalFraction)}
-            transform="rotate(-90 60 60)"
-          />
-          <text x="60" y="58" textAnchor="middle" className="ring-value">{Math.round(today / 60)}</text>
-          <text x="60" y="76" textAnchor="middle" className="ring-label">of {dailyGoalMinutes} min</text>
-        </svg>
-        <div>
-          <h3>{goalFraction >= 1 ? "Today's goal complete!" : "Today's goal"}</h3>
-          <label className="inline-field">
-            Daily goal
-            <select value={dailyGoalMinutes} onChange={(e) => setDailyGoal(Number(e.target.value))}>
-              {GOALS.map((g) => <option key={g} value={g}>{g} minutes</option>)}
-            </select>
-          </label>
+      <div className="desk-grid progress-grid">
+        <div className="card goal-card">
+          <svg viewBox="0 0 120 120" className="goal-ring" aria-hidden>
+            <circle cx="60" cy="60" r="52" className="ring-track" />
+            <circle
+              cx="60" cy="60" r="52" className="ring-fill"
+              strokeDasharray={ring} strokeDashoffset={ring * (1 - goalFraction)}
+              transform="rotate(-90 60 60)"
+            />
+            <text x="60" y="58" textAnchor="middle" className="ring-value">{Math.round(today / 60)}</text>
+            <text x="60" y="76" textAnchor="middle" className="ring-label">of {dailyGoalMinutes} min</text>
+          </svg>
+          <div>
+            <h3>{goalFraction >= 1 ? "Today's goal complete!" : "Today's goal"}</h3>
+            <div className="inline-field">
+              Daily goal
+              <Dropdown
+                label="Daily goal"
+                value={dailyGoalMinutes}
+                options={GOALS.map((g) => ({ value: g, label: `${g} minutes` }))}
+                onChange={setDailyGoal}
+              />
+            </div>
+          </div>
         </div>
-      </div>
 
-      <div className="stat-grid">
-        <div className="card stat"><span className="stat-value">{streak}</span><span className="muted small">day streak</span></div>
-        <div className="card stat"><span className="stat-value">{formatDuration(total)}</span><span className="muted small">total practice</span></div>
-        <div className="card stat"><span className="stat-value">{learnedChords.length}</span><span className="muted small">chords learned</span></div>
-        <div className="card stat">
-          <span className="stat-value">{bestAccuracy === null ? '—' : `${Math.round(bestAccuracy * 100)}%`}</span>
-          <span className="muted small">best strum accuracy</span>
+        <div className="stat-grid">
+          <div className="card stat"><span className="stat-value">{streak}</span><span className="muted small">day streak</span></div>
+          <div className="card stat"><span className="stat-value">{formatDuration(total)}</span><span className="muted small">total practice</span></div>
+          <div className="card stat"><span className="stat-value">{learnedChords.length}</span><span className="muted small">chords learned</span></div>
+          <div className="card stat">
+            <span className="stat-value">{bestAccuracy === null ? '—' : `${Math.round(bestAccuracy * 100)}%`}</span>
+            <span className="muted small">best strum accuracy</span>
+          </div>
         </div>
-      </div>
 
-      <div className="card">
-        <h3>Last 7 days</h3>
-        <div className="week-chart">
-          {week.map((d, i) => (
-            <div key={i} className="week-col" title={formatDuration(d.seconds)}>
-              <div className="week-bar-wrap">
-                <div className="goal-line" style={{ bottom: `${((dailyGoalMinutes * 60) / weekMax) * 100}%` }} />
-                <div className="week-bar" style={{ height: `${(d.seconds / weekMax) * 100}%` }} />
+        <div className="card progress-week">
+          <h3>Last 7 days</h3>
+          <div className="week-chart">
+            {week.map((d, i) => (
+              <div key={i} className="week-col" title={formatDuration(d.seconds)}>
+                <div className="week-bar-wrap">
+                  <div className="goal-line" style={{ bottom: `${((dailyGoalMinutes * 60) / weekMax) * 100}%` }} />
+                  <div className="week-bar" style={{ height: `${(d.seconds / weekMax) * 100}%` }} />
+                </div>
+                <span className="small muted">{d.label}</span>
               </div>
-              <span className="small muted">{d.label}</span>
+            ))}
+          </div>
+        </div>
+
+        <div className="card progress-features">
+          <h3>Where your time goes</h3>
+          {byFeature.map(({ f, seconds }) => (
+            <div key={f} className="feature-row">
+              <span>{FEATURE_LABELS[f]}</span>
+              <div className="feature-track"><div className="feature-fill" style={{ width: `${(seconds / featureMax) * 100}%` }} /></div>
+              <span className="muted small">{formatDuration(seconds)}</span>
             </div>
           ))}
         </div>
-      </div>
 
-      <div className="card">
-        <h3>Where your time goes</h3>
-        {byFeature.map(({ f, seconds }) => (
-          <div key={f} className="feature-row">
-            <span>{FEATURE_LABELS[f]}</span>
-            <div className="feature-track"><div className="feature-fill" style={{ width: `${(seconds / featureMax) * 100}%` }} /></div>
-            <span className="muted small">{formatDuration(seconds)}</span>
+        <div className="card progress-sessions">
+          <div className="row-between">
+            <h3>Recent sessions</h3>
+            {sessions.length > 0 && (
+              <button
+                className="btn btn-ghost btn-small"
+                onClick={() => { if (confirm('Delete all practice history and learned chords?')) resetPractice(); }}
+              >
+                Reset data
+              </button>
+            )}
           </div>
-        ))}
-      </div>
-
-      <div className="card">
-        <div className="row-between">
-          <h3>Recent sessions</h3>
-          {sessions.length > 0 && (
-            <button
-              className="btn btn-ghost btn-small"
-              onClick={() => { if (confirm('Delete all practice history and learned chords?')) resetPractice(); }}
-            >
-              Reset data
-            </button>
+          {recent.length === 0 ? (
+            <p className="muted small">No sessions yet. Tune up, open a chord, or start the trainer and your practice will show up here.</p>
+          ) : (
+            <ul className="session-list">
+              {recent.map((s) => (
+                <li key={s.id}>
+                  <span>{FEATURE_LABELS[s.feature]}</span>
+                  <span className="muted small">
+                    {new Date(s.startedAt).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })}
+                    {s.detail ? ` · ${s.detail}` : ''}
+                    {s.accuracy !== undefined ? ` · ${Math.round(s.accuracy * 100)}% accuracy` : ''}
+                  </span>
+                  <span>{formatDuration(s.seconds)}</span>
+                </li>
+              ))}
+            </ul>
           )}
         </div>
-        {recent.length === 0 ? (
-          <p className="muted small">No sessions yet. Tune up, open a chord, or start the trainer and your practice will show up here.</p>
-        ) : (
-          <ul className="session-list">
-            {recent.map((s) => (
-              <li key={s.id}>
-                <span>{FEATURE_LABELS[s.feature]}</span>
-                <span className="muted small">
-                  {new Date(s.startedAt).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })}
-                  {s.detail ? ` · ${s.detail}` : ''}
-                  {s.accuracy !== undefined ? ` · ${Math.round(s.accuracy * 100)}% accuracy` : ''}
-                </span>
-                <span>{formatDuration(s.seconds)}</span>
-              </li>
-            ))}
-          </ul>
-        )}
       </div>
     </section>
   );

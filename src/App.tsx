@@ -1,5 +1,6 @@
 import { type ComponentType, useEffect, useState } from 'react';
 import { Icon, type IconName } from './components/Icon';
+import { scrollContentToTop } from './components/scroll';
 import { ChordDetector } from './features/ChordDetector';
 import { ChordLibrary } from './features/ChordLibrary';
 import { PlayAlong } from './features/PlayAlong';
@@ -56,7 +57,7 @@ export function App() {
     window.location.hash = id;
     setTab(id);
     setMoreOpen(false);
-    window.scrollTo({ top: 0 });
+    scrollContentToTop();
   };
 
   const active = TABS.find((t) => t.id === tab)!;

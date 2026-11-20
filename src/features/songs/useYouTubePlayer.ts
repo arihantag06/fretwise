@@ -5,6 +5,7 @@ interface YTPlayer {
   getDuration(): number;
   seekTo(seconds: number, allowSeekAhead: boolean): void;
   playVideo(): void;
+  pauseVideo(): void;
   destroy(): void;
   getVideoData?(): { title?: string };
 }

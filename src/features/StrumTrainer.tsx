@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { getAudioContext } from '../audio/context';
 import { click, strum } from '../audio/synth';
 import { useAnimationFrame } from '../audio/useMicrophone';
+import { scrollContentToTop } from '../components/scroll';
 import { chordFromKey, chordName, voicingMidi, voicingsFor } from '../music/theory';
 import { usePracticeTimer } from '../store/practice';
 
@@ -52,6 +53,7 @@ const accuracyOf = (s: Score) => {
 };
 
 const cycle: Record<Step, Step> = { D: 'U', U: '-', '-': 'D' };
+const label = (k: string) => chordName(chordFromKey(k));
 
 export function StrumTrainer() {
   const [bpm, setBpm] = useState(80);
@@ -115,6 +117,7 @@ export function StrumTrainer() {
     setScore(emptyScore());
     setLast(null);
     setRunning(true);
+    scrollContentToTop();
   };
 
   const stop = () => {
@@ -178,93 +181,128 @@ export function StrumTrainer() {
 
   const accuracy = accuracyOf(score);
   const currentBar = pos && pos.bar >= 0 ? pos.bar % chords.length : -1;
+  const countIn = running && currentBar < 0;
+  const changeTempo = (delta: number) => setBpm((b) => Math.min(200, Math.max(40, b + delta)));
+
+  const patternRow = (editable: boolean) => (
+    <div className="pattern">
+      {steps.map((s, i) => (
+        <button
+          key={i}
+          className={`pattern-step ${s === '-' ? 'rest' : ''} ${pos && pos.bar >= 0 && pos.step === i ? 'now' : ''}`}
+          onClick={editable ? () => setSteps(steps.map((x, j) => (j === i ? cycle[x] : x))) : undefined}
+          tabIndex={editable ? 0 : -1}
+          aria-label={`${COUNTS[i]}: ${s === 'D' ? 'down' : s === 'U' ? 'up' : 'rest'}`}
+        >
+          <span className="arrow">{s === 'D' ? '↓' : s === 'U' ? '↑' : '·'}</span>
+          <small>{COUNTS[i]}</small>
+        </button>
+      ))}
+    </div>
+  );
+
+  if (running) {
+    return (
+      <section className="page trainer-session">
+        <div className="session-head">
+          <div className="session-chord">
+            <span className="muted small">{countIn ? 'Get ready' : 'Now'}</span>
+            <span className="session-now">{countIn ? (pos ? Math.floor(pos.step / 2) + 1 : '·') : label(chords[currentBar])}</span>
+          </div>
+          <div className="session-chord">
+            <span className="muted small">{countIn ? 'First' : 'Next'}</span>
+            <span className="session-next">{label(chords[countIn ? 0 : (currentBar + 1) % chords.length])}</span>
+          </div>
+          <div className="session-tempo">
+            <button className="icon-btn" onClick={() => changeTempo(-5)} aria-label="Slower">−</button>
+            <span><strong>{bpm}</strong><small>BPM</small></span>
+            <button className="icon-btn" onClick={() => changeTempo(5)} aria-label="Faster">+</button>
+          </div>
+        </div>
+
+        {patternRow(false)}
+
+        <div className="progression compact">
+          {chords.map((k, i) => <div key={i} className={`bar-chip ${i === currentBar ? 'now' : ''}`}>{label(k)}</div>)}
+        </div>
+
+        <div className={`judgement ${last?.j ?? ''}`}>
+          {last
+            ? `${LABELS[last.j]}${last.ms !== undefined && last.j !== 'perfect' ? ` (${last.ms > 0 ? '+' : ''}${last.ms} ms)` : ''}`
+            : 'Tap the pads in time with the arrows'}
+        </div>
+
+        <div className="tap-buttons">
+          <button className="tap-btn" onPointerDown={() => tap('D')}>↓<small>Down</small></button>
+          <button className="tap-btn" onPointerDown={() => tap('U')}>↑<small>Up</small></button>
+        </div>
+
+        <div className="score-row">
+          <span>Accuracy <strong>{accuracy === null ? '—' : `${Math.round(accuracy * 100)}%`}</strong></span>
+          <span>Perfect <strong>{score.perfect}</strong></span>
+          <span>Good <strong>{score.good}</strong></span>
+          <span>Missed <strong>{score.miss + score.wrong + score.stray + score.off}</strong></span>
+        </div>
+
+        <button className="btn btn-ghost session-stop" onClick={stop}>Stop</button>
+      </section>
+    );
+  }
 
   return (
     <section className="page">
       <header className="page-head">
         <h2>Strum trainer</h2>
-        <p className="muted">Pick a pattern and tempo, then strum along. Tap ↓/↑ (or D and U) in time to get a timing score.</p>
+        <p className="muted">Pick a pattern, chords and tempo, then strum along and tap the pads in time.</p>
       </header>
 
-      <div className="card">
-        <h3>Pattern</h3>
-        <div className="pill-row scroll-x">
-          {PATTERNS.map((p) => (
-            <button
-              key={p.name}
-              className={`pill ${p.steps.join('') === steps.join('') ? 'active' : ''}`}
-              onClick={() => setSteps(p.steps)}
-            >
-              {p.name}
-            </button>
-          ))}
-        </div>
-        <div className="pattern">
-          {steps.map((s, i) => (
-            <button
-              key={i}
-              className={`pattern-step ${s === '-' ? 'rest' : ''} ${pos && pos.bar >= 0 && pos.step === i ? 'now' : ''}`}
-              onClick={() => setSteps(steps.map((x, j) => (j === i ? cycle[x] : x)))}
-              title="Click to change"
-            >
-              <span className="arrow">{s === 'D' ? '↓' : s === 'U' ? '↑' : '·'}</span>
-              <small>{COUNTS[i]}</small>
-            </button>
-          ))}
-        </div>
-        <p className="muted small">Click any step to switch it between down, up and rest.</p>
-      </div>
-
-      <div className="card">
-        <h3>Chords</h3>
-        <div className="pill-row scroll-x">
-          {PROGRESSIONS.map((p, i) => (
-            <button key={i} className={`pill ${i === progression ? 'active' : ''}`} onClick={() => setProgression(i)}>
-              {p.map((k) => chordName(chordFromKey(k))).join(' – ')}
-            </button>
-          ))}
-        </div>
-        <div className="progression">
-          {chords.map((k, i) => (
-            <div key={i} className={`bar-chip ${i === currentBar ? 'now' : ''}`}>{chordName(chordFromKey(k))}</div>
-          ))}
-        </div>
-      </div>
-
-      <div className="card trainer-controls">
-        <div className="tempo">
-          <button className="btn btn-ghost" onClick={() => setBpm(Math.max(40, bpm - 5))}>−</button>
-          <div className="tempo-value"><span>{bpm}</span><small>BPM</small></div>
-          <button className="btn btn-ghost" onClick={() => setBpm(Math.min(200, bpm + 5))}>+</button>
-        </div>
-        <input type="range" min={40} max={200} value={bpm} onChange={(e) => setBpm(Number(e.target.value))} aria-label="Tempo" />
-        <div className="toggles">
-          <label><input type="checkbox" checked={metronome} onChange={(e) => setMetronome(e.target.checked)} /> Metronome</label>
-          <label><input type="checkbox" checked={playGuitar} onChange={(e) => setPlayGuitar(e.target.checked)} /> Guitar sound</label>
-        </div>
-        {running
-          ? <button className="btn btn-ghost" onClick={stop}>Stop</button>
-          : <button className="btn btn-primary" onClick={start}>Start (1 bar count-in)</button>}
-        {running && pos && pos.bar < 0 && <p className="muted">Count-in…</p>}
-      </div>
-
-      {running && (
-        <div className="card tap-card">
-          <div className="tap-buttons">
-            <button className="tap-btn" onPointerDown={() => tap('D')}>↓<small>Down</small></button>
-            <button className="tap-btn" onPointerDown={() => tap('U')}>↑<small>Up</small></button>
+      <div className="desk-grid trainer-grid">
+        <div className="card trainer-pattern">
+          <h3>Pattern</h3>
+          <div className="choice-grid">
+            {PATTERNS.map((p) => (
+              <button
+                key={p.name}
+                className={`choice ${p.steps.join('') === steps.join('') ? 'active' : ''}`}
+                onClick={() => setSteps(p.steps)}
+              >
+                {p.name}
+              </button>
+            ))}
           </div>
-          <div className={`judgement ${last?.j ?? ''}`}>
-            {last ? `${LABELS[last.j]}${last.ms !== undefined && last.j !== 'perfect' ? ` (${last.ms > 0 ? '+' : ''}${last.ms} ms)` : ''}` : 'Tap along to start scoring'}
-          </div>
-          <div className="score-row">
-            <span>Accuracy <strong>{accuracy === null ? '—' : `${Math.round(accuracy * 100)}%`}</strong></span>
-            <span>Perfect {score.perfect}</span>
-            <span>Good {score.good}</span>
-            <span>Missed {score.miss + score.wrong + score.stray + score.off}</span>
+          {patternRow(true)}
+          <p className="muted small">Tap any step to switch it between down, up and rest.</p>
+        </div>
+
+        <div className="card trainer-chords">
+          <h3>Chords</h3>
+          <div className="choice-grid">
+            {PROGRESSIONS.map((p, i) => (
+              <button key={i} className={`choice ${i === progression ? 'active' : ''}`} onClick={() => setProgression(i)}>
+                {p.map(label).join(' – ')}
+              </button>
+            ))}
           </div>
         </div>
-      )}
+
+        <div className="card trainer-controls">
+          <h3 className="tempo-heading">Tempo</h3>
+          <div className="tempo">
+            <button className="btn btn-ghost" onClick={() => changeTempo(-5)} aria-label="Slower">−</button>
+            <div className="tempo-value"><span>{bpm}</span><small>BPM</small></div>
+            <button className="btn btn-ghost" onClick={() => changeTempo(5)} aria-label="Faster">+</button>
+          </div>
+          <input type="range" min={40} max={200} value={bpm} onChange={(e) => setBpm(Number(e.target.value))} aria-label="Tempo" />
+          <div className="toggles">
+            <label><input type="checkbox" checked={metronome} onChange={(e) => setMetronome(e.target.checked)} /> Metronome</label>
+            <label><input type="checkbox" checked={playGuitar} onChange={(e) => setPlayGuitar(e.target.checked)} /> Guitar sound</label>
+          </div>
+        </div>
+      </div>
+
+      <div className="sticky-action">
+        <button className="btn btn-primary" onClick={start}>Start · {chords.map(label).join(' ')} at {bpm} BPM</button>
+      </div>
     </section>
   );
 }
