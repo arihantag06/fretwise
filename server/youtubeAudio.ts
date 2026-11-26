@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join } from 'node:path';
 import type { Plugin } from 'vite';
+import { startWarp } from './warp.ts';
 
 const ROUTE = '/yt-audio';
 /** Answers without downloading anything, so the app can check that a home server is reachable. */
@@ -95,6 +96,18 @@ function cookieArgs(): string[] {
   return ['--cookies', file];
 }
 
+/** With USE_WARP=1, downloads go through Cloudflare WARP (see warp.ts). */
+async function proxyArgs(): Promise<string[]> {
+  if (process.env.USE_WARP !== '1') return [];
+  try {
+    return ['--proxy', await startWarp(CACHE_DIR, () => { ytDlp = null; })];
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : String(e);
+    console.error(`Cloudflare WARP could not start: ${reason}`);
+    throw new DownloadError(502, `Cloudflare WARP could not start (${reason}). Remove USE_WARP to download without it.`);
+  }
+}
+
 /**
  * Prefers the official standalone build, downloaded once: it ships the scripts that solve
  * YouTube's signature challenges, which package-manager installs often lack. A yt-dlp on the
@@ -106,7 +119,7 @@ async function findYtDlp(): Promise<YtDlp> {
     const help = bin && (await run(bin, ['--help']));
     if (!help) continue;
     const extraArgs = help.includes('--js-runtimes') ? ['--js-runtimes', `node:${process.execPath}`] : [];
-    return { bin: bin!, extraArgs: [...extraArgs, ...cookieArgs()] };
+    return { bin: bin!, extraArgs: [...extraArgs, ...cookieArgs(), ...(await proxyArgs())] };
   }
   throw new DownloadError(501, 'yt-dlp could not be downloaded from GitHub. Check your internet connection, or install yt-dlp yourself (github.com/yt-dlp/yt-dlp).');
 }

@@ -52,10 +52,9 @@ server.listen(PORT, () => {
   tunnel.on('exit', (code) => {
     if (code !== null) console.log(`cloudflared stopped (exit code ${code}). The app can no longer reach this server.`);
   });
-  const stop = () => {
-    tunnel.kill();
-    process.exit(0);
-  };
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
+  process.once('exit', () => tunnel.kill());
 });
+
+// Exiting through process.exit lets helpers (the tunnel, the WARP proxy) stop on 'exit'.
+process.on('SIGINT', () => process.exit(0));
+process.on('SIGTERM', () => process.exit(0));
