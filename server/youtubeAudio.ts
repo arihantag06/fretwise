@@ -4,10 +4,13 @@ import {
   chmodSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join } from 'node:path';
-import type { Connect, Plugin } from 'vite';
+import type { Plugin } from 'vite';
 
 const ROUTE = '/yt-audio';
+/** Answers without downloading anything, so the app can check that a home server is reachable. */
+const PING = `${ROUTE}/ping`;
 const CACHE_DIR = join(tmpdir(), 'fretwise-youtube');
 const MAX_SECONDS = 10 * 60;
 const VIDEO_ID = /^[\w-]{11}$/;
@@ -17,9 +20,13 @@ interface Download {
   title: string;
 }
 
+// No parameter properties: `node server/ytServer.ts` runs this file with type stripping only.
 class DownloadError extends Error {
-  constructor(readonly status: number, message: string) {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
     super(message);
+    this.status = status;
   }
 }
 
@@ -76,6 +83,19 @@ async function standalone(): Promise<string | null> {
 }
 
 /**
+ * YouTube often answers servers in data centres (Render, Oracle…) with "Sign in to confirm you're not
+ * a bot". Cookies from a signed-in browser get past it: YTDLP_COOKIES holds a cookies.txt export
+ * (Netscape format). Use a spare account, since YouTube may lock accounts it sees doing this.
+ */
+function cookieArgs(): string[] {
+  const cookies = process.env.YTDLP_COOKIES?.trim();
+  if (!cookies) return [];
+  const file = join(CACHE_DIR, 'cookies.txt');
+  writeFileSync(file, `${cookies}\n`, { mode: 0o600 });
+  return ['--cookies', file];
+}
+
+/**
  * Prefers the official standalone build, downloaded once: it ships the scripts that solve
  * YouTube's signature challenges, which package-manager installs often lack. A yt-dlp on the
  * PATH is the fallback.
@@ -84,7 +104,9 @@ async function findYtDlp(): Promise<YtDlp> {
   mkdirSync(CACHE_DIR, { recursive: true });
   for (const bin of [await standalone(), 'yt-dlp']) {
     const help = bin && (await run(bin, ['--help']));
-    if (help) return { bin: bin!, extraArgs: help.includes('--js-runtimes') ? ['--js-runtimes', `node:${process.execPath}`] : [] };
+    if (!help) continue;
+    const extraArgs = help.includes('--js-runtimes') ? ['--js-runtimes', `node:${process.execPath}`] : [];
+    return { bin: bin!, extraArgs: [...extraArgs, ...cookieArgs()] };
   }
   throw new DownloadError(501, 'yt-dlp could not be downloaded from GitHub. Check your internet connection, or install yt-dlp yourself (github.com/yt-dlp/yt-dlp).');
 }
@@ -132,16 +154,27 @@ async function download(id: string): Promise<Download> {
 
 const inFlight = new Map<string, Promise<Download>>();
 
-const handler: Connect.NextHandleFunction = (req, res, next) => {
+/** Handles the audio routes and returns true, or returns false for any other URL. */
+export function handleYouTubeAudio(req: IncomingMessage, res: ServerResponse): boolean {
   const url = new URL(req.url ?? '', 'http://localhost');
-  if (url.pathname !== ROUTE) return next();
-  const id = url.searchParams.get('id') ?? '';
+  if (url.pathname !== ROUTE && url.pathname !== PING) return false;
+  // A deployed copy of the app (e.g. on Vercel) fetches from a home server on another origin.
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Expose-Headers', 'X-Title, Content-Length');
   const fail = (status: number, message: string) => {
     res.statusCode = status;
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.end(message);
   };
-  if (!VIDEO_ID.test(id)) return fail(400, 'That is not a YouTube video ID.');
+  if (url.pathname === PING) {
+    fail(200, 'fretwise');
+    return true;
+  }
+  const id = url.searchParams.get('id') ?? '';
+  if (!VIDEO_ID.test(id)) {
+    fail(400, 'That is not a YouTube video ID.');
+    return true;
+  }
 
   const cached = fromCache(id);
   let job = cached ? Promise.resolve(cached) : inFlight.get(id);
@@ -158,11 +191,16 @@ const handler: Connect.NextHandleFunction = (req, res, next) => {
     },
     (e: unknown) => fail(e instanceof DownloadError ? e.status : 500, e instanceof Error ? e.message : 'Download failed.'),
   );
+  return true;
+}
+
+const middleware = (req: IncomingMessage, res: ServerResponse, next: () => void) => {
+  if (!handleYouTubeAudio(req, res)) next();
 };
 
 /** Serves a YouTube video's audio track (via yt-dlp, cached on disk) so it can be processed like an uploaded file. */
 export const youtubeAudio = (): Plugin => ({
   name: 'fretwise-youtube-audio',
-  configureServer: (server) => { server.middlewares.use(handler); },
-  configurePreviewServer: (server) => { server.middlewares.use(handler); },
+  configureServer: (server) => { server.middlewares.use(middleware); },
+  configurePreviewServer: (server) => { server.middlewares.use(middleware); },
 });

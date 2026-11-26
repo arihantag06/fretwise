@@ -1,0 +1,19 @@
+# YouTube download server for the deployed app (see server/ytServer.ts). On Render: New → Blueprint
+# → pick this repo. Then paste the service's https://….onrender.com address into
+# Karaoke → YouTube link → Home download server.
+services:
+  - type: web
+    name: fretwise-yt
+    runtime: node
+    plan: free
+    # The server only uses Node's built-in modules, so there is nothing to install or build.
+    buildCommand: echo "Nothing to build"
+    startCommand: node server/ytServer.ts --no-tunnel
+    healthCheckPath: /yt-audio/ping
+    envVars:
+      # Running .ts files directly needs Node 22.18 or newer.
+      - key: NODE_VERSION
+        value: "24"
+      # Optional: a cookies.txt export from a spare YouTube account, if YouTube blocks the server.
+      - key: YTDLP_COOKIES
+        sync: false

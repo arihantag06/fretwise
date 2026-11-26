@@ -9,6 +9,8 @@ import { usePracticeTimer } from '../../store/practice';
 import { LyricsPanel } from '../songs/LyricsPanel';
 import { MiniPlayer } from '../songs/MiniPlayer';
 import { youtubeId } from '../songs/youtube';
+import { fetchYouTubeAudio } from './downloadServer';
+import { DownloadServerSettings } from './DownloadServerSettings';
 import { TabCapture } from './TabCapture';
 import { useKaraokePlayer } from './useKaraokePlayer';
 
@@ -107,14 +109,13 @@ export function Karaoke() {
     const artwork = `https://i.ytimg.com/vi/${id}/mqdefault.jpg`;
     const current = begin({ name: 'YouTube video', lyricsKey: `yt:${id}`, artwork }, 'downloading');
     setSemitones(0);
-    // Static hosts (e.g. Vercel) have no download server: the request fails or returns the app's
-    // HTML. Then the song is recorded from the tab instead.
-    const res = await fetch(`/yt-audio?id=${id}`).catch(() => null);
+    // Static hosts (e.g. Vercel) can't download unless a home server is set up; without one, the
+    // song is recorded from the tab instead.
+    const res = await fetchYouTubeAudio(id);
     if (!current()) return;
-    const isAudio = res?.headers.get('Content-Type')?.startsWith('audio/');
-    if (!res?.ok || !isAudio) {
+    if (!res?.ok) {
       if (res?.status === 413) return fail(await res.text());
-      const serverError = res && !res.ok && res.headers.get('Content-Type')?.startsWith('text/plain') ? await res.text() : null;
+      const serverError = res ? await res.text() : null;
       setStatus('idle');
       setCapture({ id, artwork, reason: serverError ? `The download didn't work (${serverError.replace(/\.$/, '')}).` : undefined });
       return;
@@ -241,6 +242,8 @@ export function Karaoke() {
               <span className="muted small">Songs up to {MAX_MINUTES} minutes.</span>
             </form>
           )}
+
+          {mode === 'youtube' && !import.meta.env.DEV && <DownloadServerSettings />}
 
           {mode === 'youtube' && capture && (
             <TabCapture
