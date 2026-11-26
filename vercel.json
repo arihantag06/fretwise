@@ -2,8 +2,8 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "rewrites": [
     { "source": "/ug/search", "destination": "https://www.ultimate-guitar.com/search.php" },
-    { "source": "/ug/tab/:path*", "destination": "https://tabs.ultimate-guitar.com/tab/:path*" },
-    { "source": "/gte/:path*", "destination": "https://www.guitaretab.com/:path*" },
-    { "source": "/gtcc/:path*", "destination": "https://www.guitartabs.cc/:path*" }
+    { "source": "/ug/tab/(.*)", "destination": "https://tabs.ultimate-guitar.com/tab/$1" },
+    { "source": "/gte/(.*)", "destination": "https://www.guitaretab.com/$1" },
+    { "source": "/gtcc/(.*)", "destination": "https://www.guitartabs.cc/$1" }
   ]
 }
