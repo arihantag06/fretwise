@@ -65,7 +65,7 @@ export function splitVersion(text: string) {
   return { title: m ? text.slice(0, m.index).trim() : text.trim(), version: m ? Number(m[1]) : 1 };
 }
 
-/** Fetches a page through the dev-server proxy. */
+/** Fetches a page through the dev-server proxy, or the matching rewrites in vercel.json when deployed. */
 export async function getHtml(path: string, signal?: AbortSignal): Promise<string> {
   let res: Response;
   try {

@@ -1,6 +1,8 @@
 /// <reference types="node" />
 import { execFile, spawn } from 'node:child_process';
-import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, utimesSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import type { Connect, Plugin } from 'vite';
@@ -10,8 +12,6 @@ const CACHE_DIR = join(tmpdir(), 'fretwise-youtube');
 const MAX_SECONDS = 10 * 60;
 const VIDEO_ID = /^[\w-]{11}$/;
 const CONTENT_TYPES: Record<string, string> = { '.m4a': 'audio/mp4', '.mp4': 'audio/mp4', '.webm': 'audio/webm', '.opus': 'audio/ogg', '.mp3': 'audio/mpeg' };
-const NOT_INSTALLED = 'yt-dlp is not installed. Install it with "brew install yt-dlp", then try again.';
-
 interface Download {
   file: string;
   title: string;
@@ -30,21 +30,75 @@ function fromCache(id: string): Download | null {
   return audio ? { file: join(CACHE_DIR, audio), title: readFileSync(titleFile, 'utf8') } : null;
 }
 
-/** Newer yt-dlp needs a JavaScript runtime for YouTube; the one running this server will do. */
-let jsRuntimeArgs: string[] | null = null;
-const jsRuntime = () => new Promise<string[]>((resolve) => {
-  if (jsRuntimeArgs) return resolve(jsRuntimeArgs);
-  execFile('yt-dlp', ['--help'], (error, stdout) => {
-    const args = stdout?.includes('--js-runtimes') ? ['--js-runtimes', `node:${process.execPath}`] : [];
-    if (!error) jsRuntimeArgs = args;
-    resolve(args);
-  });
+const RELEASES = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/';
+/** Self-contained builds that need no Python, so a fresh clone works without installing anything. */
+const STANDALONE: Partial<Record<NodeJS.Platform, string>> = {
+  darwin: 'yt-dlp_macos',
+  linux: process.arch === 'arm64' ? 'yt-dlp_linux_aarch64' : 'yt-dlp_linux',
+  win32: process.arch === 'arm64' ? 'yt-dlp_arm64.exe' : 'yt-dlp.exe',
+};
+const BUNDLED = join(CACHE_DIR, process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
+/** YouTube changes often and old yt-dlp versions stop working, so the downloaded copy updates itself weekly. */
+const UPDATE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
+
+const run = (bin: string, args: string[]) => new Promise<string | null>((resolve) => {
+  execFile(bin, args, { maxBuffer: 1 << 22 }, (error, stdout) => resolve(error ? null : stdout));
 });
 
-async function download(id: string): Promise<Download> {
+async function fetchStandalone() {
+  const asset = STANDALONE[process.platform];
+  if (!asset) throw new DownloadError(501, 'Install yt-dlp (github.com/yt-dlp/yt-dlp) to load YouTube songs on this system.');
+  const res = await fetch(RELEASES + asset).catch(() => null);
+  if (!res?.ok) throw new DownloadError(502, 'yt-dlp could not be downloaded from GitHub. Check your internet connection and try again.');
+  const part = `${BUNDLED}.part`;
+  writeFileSync(part, Buffer.from(await res.arrayBuffer()));
+  chmodSync(part, 0o755);
+  renameSync(part, BUNDLED);
+}
+
+interface YtDlp {
+  bin: string;
+  /** Newer yt-dlp needs a JavaScript runtime for YouTube; the Node running this server will do. */
+  extraArgs: string[];
+}
+
+async function standalone(): Promise<string | null> {
+  try {
+    if (!existsSync(BUNDLED)) await fetchStandalone();
+    else if (Date.now() - statSync(BUNDLED).mtimeMs > UPDATE_AFTER_MS) {
+      await run(BUNDLED, ['-U']);
+      utimesSync(BUNDLED, new Date(), new Date());
+    }
+    return BUNDLED;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Prefers the official standalone build, downloaded once: it ships the scripts that solve
+ * YouTube's signature challenges, which package-manager installs often lack. A yt-dlp on the
+ * PATH is the fallback.
+ */
+async function findYtDlp(): Promise<YtDlp> {
   mkdirSync(CACHE_DIR, { recursive: true });
+  for (const bin of [await standalone(), 'yt-dlp']) {
+    const help = bin && (await run(bin, ['--help']));
+    if (help) return { bin: bin!, extraArgs: help.includes('--js-runtimes') ? ['--js-runtimes', `node:${process.execPath}`] : [] };
+  }
+  throw new DownloadError(501, 'yt-dlp could not be downloaded from GitHub. Check your internet connection, or install yt-dlp yourself (github.com/yt-dlp/yt-dlp).');
+}
+
+let ytDlp: Promise<YtDlp> | null = null;
+const getYtDlp = () => (ytDlp ??= findYtDlp().catch((e: unknown) => {
+  ytDlp = null;
+  throw e;
+}));
+
+async function download(id: string): Promise<Download> {
+  const { bin, extraArgs } = await getYtDlp();
   const args = [
-    ...(await jsRuntime()),
+    ...extraArgs,
     '--no-playlist', '--no-simulate', '--no-progress',
     // m4a decodes in every browser, Safari included; no ffmpeg needed since nothing is converted.
     '-f', 'bestaudio[ext=m4a]/bestaudio/best',
@@ -54,12 +108,15 @@ async function download(id: string): Promise<Download> {
     '--', id,
   ];
   return new Promise((resolve, reject) => {
-    const proc = spawn('yt-dlp', args);
+    const proc = spawn(bin, args);
     let out = '';
     let err = '';
     proc.stdout.on('data', (d: Buffer) => { out += d; });
     proc.stderr.on('data', (d: Buffer) => { err += d; });
-    proc.on('error', (e: NodeJS.ErrnoException) => reject(e.code === 'ENOENT' ? new DownloadError(501, NOT_INSTALLED) : e));
+    proc.on('error', (e: NodeJS.ErrnoException) => {
+      ytDlp = null;
+      reject(e.code === 'ENOENT' ? new DownloadError(501, 'yt-dlp went missing. Try again to download it.') : e);
+    });
     proc.on('close', (code) => {
       const [title, file] = out.trim().split('\n');
       if (code === 0 && file && existsSync(file)) {

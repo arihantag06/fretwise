@@ -33,7 +33,9 @@ declare global {
   }
 }
 
-const STATE_PLAYING = 1;
+/** States reported by the IFrame Player API. */
+export const YT_STATE = { ended: 0, playing: 1, paused: 2, buffering: 3 } as const;
+const STATE_PLAYING = YT_STATE.playing;
 let api: Promise<YTNamespace> | null = null;
 
 function loadApi(): Promise<YTNamespace> {
@@ -57,6 +59,7 @@ export function useYouTubePlayer(videoId: string) {
   const playerRef = useRef<YTPlayer | null>(null);
   const [ready, setReady] = useState(false);
   const [playing, setPlaying] = useState(false);
+  const [state, setState] = useState(-1);
   const [title, setTitle] = useState('');
   const [duration, setDuration] = useState(0);
 
@@ -88,6 +91,7 @@ export function useYouTubePlayer(videoId: string) {
           },
           onStateChange: (e) => {
             setPlaying(e.data === STATE_PLAYING);
+            setState(e.data);
             refresh(e.target);
           },
         },
@@ -101,9 +105,10 @@ export function useYouTubePlayer(videoId: string) {
       container.innerHTML = '';
       setReady(false);
       setPlaying(false);
+      setState(-1);
       setTitle('');
     };
   }, [videoId]);
 
-  return { containerRef, player: playerRef, ready, playing, title, duration };
+  return { containerRef, player: playerRef, ready, playing, state, title, duration };
 }

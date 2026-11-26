@@ -695,6 +695,7 @@ button.lyrics-result-info { cursor: pointer; }
 .karaoke-grid { display: flex; flex-direction: column; gap: inherit; }
 .karaoke-side { display: contents; }
 .karaoke-method { display: flex; flex-direction: column; gap: var(--space-2); }
+.karaoke-capture .btn { align-self: flex-start; }
 .karaoke-link { flex-wrap: wrap; }
 .karaoke-link input { flex: 1 1 12rem; }
 .karaoke-link > span { flex-basis: 100%; }

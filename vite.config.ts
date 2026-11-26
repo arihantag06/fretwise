@@ -14,7 +14,10 @@ const site = (prefix: string, target: string, path = ''): ProxyOptions => ({
   rewrite: (p) => p.replace(prefix, path),
 });
 
-/** Chord sites block cross-origin requests, so chord sheets are fetched through the dev/preview server. */
+/**
+ * Chord sites block cross-origin requests, so chord sheets are fetched through the dev/preview
+ * server. vercel.json has the same routes as rewrites for the deployed site; keep them in step.
+ */
 const chordSites: Record<string, ProxyOptions> = {
   '/ug/search': site('/ug/search', 'https://www.ultimate-guitar.com', '/search.php'),
   '/ug/tab/': site('/ug', 'https://tabs.ultimate-guitar.com'),

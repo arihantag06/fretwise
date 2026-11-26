@@ -9,6 +9,7 @@ import { usePracticeTimer } from '../../store/practice';
 import { LyricsPanel } from '../songs/LyricsPanel';
 import { MiniPlayer } from '../songs/MiniPlayer';
 import { youtubeId } from '../songs/youtube';
+import { TabCapture } from './TabCapture';
 import { useKaraokePlayer } from './useKaraokePlayer';
 
 const MAX_MINUTES = 10;
@@ -42,8 +43,6 @@ async function toModelFormat(buffer: AudioBuffer): Promise<AudioBuffer> {
   source.start();
   return offline.startRendering();
 }
-const NO_SERVER = 'YouTube songs are downloaded by the Fretwise server. Run the app with npm run dev or npm run preview.';
-
 export function Karaoke() {
   const [mode, setMode] = useState<'file' | 'youtube'>('file');
   const [link, setLink] = useState('');
@@ -57,6 +56,7 @@ export function Karaoke() {
   const [exporting, setExporting] = useState(false);
   const [time, setTime] = useState(0);
   const [method, setMethod] = useState<RemovalMethod>('ai');
+  const [capture, setCapture] = useState<{ id: string; artwork: string; reason?: string } | null>(null);
   /** Kept alive between songs so the AI model is only loaded once. */
   const workerRef = useRef<Worker | null>(null);
   const busy = useRef(false);
@@ -83,6 +83,7 @@ export function Karaoke() {
       busy.current = false;
     }
     const id = ++loadId.current;
+    setCapture(null);
     setSong(next);
     setTracks(null);
     setError(null);
@@ -106,20 +107,28 @@ export function Karaoke() {
     const artwork = `https://i.ytimg.com/vi/${id}/mqdefault.jpg`;
     const current = begin({ name: 'YouTube video', lyricsKey: `yt:${id}`, artwork }, 'downloading');
     setSemitones(0);
-    let res: Response;
-    try {
-      res = await fetch(`/yt-audio?id=${id}`);
-    } catch {
-      return current() && fail(NO_SERVER);
-    }
+    // Static hosts (e.g. Vercel) have no download server: the request fails or returns the app's
+    // HTML. Then the song is recorded from the tab instead.
+    const res = await fetch(`/yt-audio?id=${id}`).catch(() => null);
     if (!current()) return;
-    const isAudio = res.headers.get('Content-Type')?.startsWith('audio/');
-    if (!res.ok || !isAudio) return fail(res.status === 404 || (res.ok && !isAudio) ? NO_SERVER : await res.text());
+    const isAudio = res?.headers.get('Content-Type')?.startsWith('audio/');
+    if (!res?.ok || !isAudio) {
+      if (res?.status === 413) return fail(await res.text());
+      const serverError = res && !res.ok && res.headers.get('Content-Type')?.startsWith('text/plain') ? await res.text() : null;
+      setStatus('idle');
+      setCapture({ id, artwork, reason: serverError ? `The download didn't work (${serverError.replace(/\.$/, '')}).` : undefined });
+      return;
+    }
     const title = decodeURIComponent(res.headers.get('X-Title') ?? '') || 'YouTube video';
     setSong({ name: title, lyricsKey: `yt:${id}`, artwork });
     setStatus('decoding');
     const data = await res.arrayBuffer();
     if (current()) await separate(data, current);
+  };
+
+  const onRecorded = (id: string, artwork: string) => (data: ArrayBuffer, title: string) => {
+    const current = begin({ name: title || 'YouTube video', lyricsKey: `yt:${id}`, artwork }, 'decoding');
+    void separate(data, current);
   };
 
   const separate = async (data: ArrayBuffer, current: () => boolean) => {
@@ -229,8 +238,18 @@ export function Karaoke() {
                 onChange={(e) => setLink(e.target.value)}
               />
               <button className="btn btn-primary" type="submit" disabled={status === 'downloading'}>Make karaoke</button>
-              <span className="muted small">Songs up to {MAX_MINUTES} minutes. The audio is downloaded once and kept for next time.</span>
+              <span className="muted small">Songs up to {MAX_MINUTES} minutes.</span>
             </form>
+          )}
+
+          {mode === 'youtube' && capture && (
+            <TabCapture
+              key={capture.id}
+              videoId={capture.id}
+              maxSeconds={MAX_MINUTES * 60}
+              reason={capture.reason}
+              onRecorded={onRecorded(capture.id, capture.artwork)}
+            />
           )}
 
           <div className="karaoke-method">
