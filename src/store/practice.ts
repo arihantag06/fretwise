@@ -1,6 +1,6 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react';
 
-export type Feature = 'tuner' | 'chords' | 'detector' | 'trainer' | 'playalong' | 'songchords';
+export type Feature = 'tuner' | 'chords' | 'detector' | 'trainer' | 'playalong' | 'songchords' | 'karaoke';
 
 export const FEATURE_LABELS: Record<Feature, string> = {
   tuner: 'Tuner',
@@ -9,6 +9,7 @@ export const FEATURE_LABELS: Record<Feature, string> = {
   trainer: 'Strum trainer',
   playalong: 'Play along',
   songchords: 'Song chords',
+  karaoke: 'Karaoke',
 };
 
 export interface Session {

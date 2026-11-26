@@ -542,6 +542,8 @@ input[type='checkbox'] { width: 20px; height: 20px; margin: 0; accent-color: var
 .mini-progress-fill { height: 3px; background: var(--accent); border-radius: 0 2px 2px 0; transition: width 0.2s linear; }
 .progress-track { height: 8px; background: var(--surface-2); border-radius: 99px; overflow: hidden; }
 .progress-fill { height: 100%; background: var(--accent); transition: width 0.2s; }
+.progress-fill.indeterminate { width: 30%; animation: indeterminate 1.2s ease-in-out infinite; }
+@keyframes indeterminate { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 .result { display: flex; flex-direction: column; gap: var(--space-4); }
 .song-title { text-align: center; }
 .song-title h3 { font-family: var(--font-display); font-size: var(--text-xl); font-weight: 700; overflow-wrap: anywhere; }
@@ -688,6 +690,16 @@ button.lyrics-result-info { cursor: pointer; }
 .file-btn { align-self: flex-start; }
 .file-btn input { display: none; }
 .sync-bar { display: flex; justify-content: center; }
+
+/* Karaoke: big, bright lyrics for singing along */
+.karaoke-grid { display: flex; flex-direction: column; gap: inherit; }
+.karaoke-side { display: contents; }
+.karaoke-method { display: flex; flex-direction: column; gap: var(--space-2); }
+.karaoke-link { flex-wrap: wrap; }
+.karaoke-link input { flex: 1 1 12rem; }
+.karaoke-link > span { flex-basis: 100%; }
+.karaoke-lyrics .lyric-line { font-size: var(--text-2xl); font-family: var(--font-display); }
+.karaoke-lyrics .lyric-line.active { color: var(--accent); }
 .sync-btn { width: 100%; min-height: 56px; font-size: var(--text-lg); box-shadow: var(--shadow); }
 .toggle-row { display: flex; align-items: flex-start; gap: var(--space-3); cursor: pointer; }
 .toggle-row input { flex: none; margin-top: 2px; }
@@ -872,6 +884,16 @@ button.lyrics-result-info { cursor: pointer; }
   .songs-saved .saved-thumb { width: 36px; height: 36px; }
   .songs-saved { gap: var(--space-2); }
   .songs-saved .saved-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; margin-inline: calc(-1 * var(--space-2)); }
+
+  /* Karaoke: upload and vocal controls on the left, lyrics filling the right */
+  .karaoke-grid {
+    flex: 1 1 auto; min-height: 0; display: grid; gap: var(--space-5);
+    grid-template-columns: minmax(300px, 360px) minmax(0, 1fr);
+  }
+  .karaoke-side { display: flex; flex-direction: column; gap: var(--space-3); min-height: 0; overflow-y: auto; }
+  .karaoke-side > * { flex-shrink: 0; }
+  .karaoke-lyrics { min-height: 0; }
+  .karaoke-lyrics .lyric-line { font-size: var(--text-3xl); }
 
   /* Tuner: the gauge on the left, settings and strings on the right */
   .tuner-grid {

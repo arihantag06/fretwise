@@ -7,6 +7,7 @@ import { PlayAlong } from './features/PlayAlong';
 import { Progress } from './features/Progress';
 import { StrumTrainer } from './features/StrumTrainer';
 import { Tuner } from './features/Tuner';
+import { Karaoke } from './features/karaoke/Karaoke';
 import { SongChords } from './features/songs/SongChords';
 import { currentStreak, dayKey, formatDuration, secondsByDay, usePractice } from './store/practice';
 import { type ThemePref, setThemePref, useTheme } from './theme';
@@ -18,6 +19,7 @@ const TABS = [
   { id: 'trainer', label: 'Practice', icon: 'trainer', Component: StrumTrainer, primary: true },
   { id: 'detect', label: 'Chord detector', icon: 'detect', Component: ChordDetector, primary: false },
   { id: 'play', label: 'Play along', icon: 'play', Component: PlayAlong, primary: false },
+  { id: 'karaoke', label: 'Karaoke', icon: 'karaoke', Component: Karaoke, primary: false },
   { id: 'progress', label: 'Progress', icon: 'progress', Component: Progress, primary: false },
 ] as const satisfies readonly { id: string; label: string; icon: IconName; primary: boolean; Component: ComponentType }[];
 
