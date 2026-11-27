@@ -74,6 +74,12 @@ function takeCrashNotice(): string | null {
 
 let crashNotice = takeCrashNotice();
 
+// Saved tracks and the half-precision model from an earlier, less clean version of the AI.
+if (typeof caches !== 'undefined') {
+  void caches.delete('fretwise-karaoke').catch(() => false);
+  void caches.open('fretwise-models').then((cache) => cache.delete('/models/UVR-MDX-NET-Inst_HQ_3.fp16.onnx')).catch(() => false);
+}
+
 /** Phones, tablets (iPadOS reports itself as a Mac with a touch screen) and devices with little memory. */
 const LOW_MEMORY = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)
   || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent))
