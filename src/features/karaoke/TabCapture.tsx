@@ -7,7 +7,7 @@ interface Props {
   maxSeconds: number;
   /** Why the server couldn't download the song, if it tried. */
   reason?: string;
-  onRecorded: (audio: ArrayBuffer, title: string) => void;
+  onRecorded: (audio: Blob, title: string) => void;
 }
 
 interface Recording {
@@ -45,7 +45,7 @@ export function TabCapture({ videoId, maxSeconds, reason, onRecorded }: Props) {
     rec.current = null;
     setRecording(false);
     r.recorder.onstop = keep
-      ? async () => onRecorded(await new Blob(r.chunks, { type: r.recorder.mimeType }).arrayBuffer(), titleRef.current)
+      ? () => onRecorded(new Blob(r.chunks, { type: r.recorder.mimeType }), titleRef.current)
       : null;
     if (r.recorder.state !== 'inactive') r.recorder.stop();
     r.stream.getTracks().forEach((t) => t.stop());

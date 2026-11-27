@@ -2,6 +2,7 @@ import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { getAudioContext } from '../../audio/context';
 import { useAnimationFrame } from '../../audio/useMicrophone';
 import { MDX } from '../../audio/mdx';
+import { type OnlineStage, separateOnline } from '../../audio/onlineSeparator';
 import { renderMix } from '../../audio/pitchShiftNode';
 import { type RemovalMethod, type VocalRemovalRequest, type VocalRemovalResponse } from '../../audio/vocalRemover';
 import { encodeWav } from '../../audio/wav';
@@ -25,6 +26,13 @@ const VOCAL_PRESETS = [
 ];
 
 type Status = 'idle' | 'downloading' | 'decoding' | 'separating' | 'ready' | 'error';
+type Method = RemovalMethod | 'online';
+
+const ONLINE_STAGES: Record<OnlineStage, string> = {
+  uploading: 'Uploading the song…',
+  separating: 'Removing vocals on the server (usually under a minute)…',
+  downloading: 'Downloading the karaoke track…',
+};
 
 interface Song {
   name: string;
@@ -61,7 +69,7 @@ function takeCrashNotice(): string | null {
   localStorage.removeItem(PROCESSING_KEY);
   const at = Number(raw);
   if (!at || Date.now() - at > CRASH_WINDOW_MS) return null;
-  return 'The page reloaded while making the last karaoke track, which usually means this device ran out of memory. Try a shorter song, or the Quick method, which needs less memory.';
+  return 'The page reloaded while making the last karaoke track, which usually means this device ran out of memory. Use the Online method, which does the work on a server.';
 }
 
 let crashNotice = takeCrashNotice();
@@ -84,11 +92,15 @@ export function Karaoke() {
   const [semitones, setSemitones] = useState(0);
   const [exporting, setExporting] = useState(false);
   const [time, setTime] = useState(0);
-  const [method, setMethod] = useState<RemovalMethod>('ai');
+  const [method, setMethod] = useState<Method>(LOW_MEMORY ? 'online' : 'ai');
+  const [onlineStage, setOnlineStage] = useState<OnlineStage>('uploading');
   const [capture, setCapture] = useState<{ id: string; artwork: string; reason?: string } | null>(null);
   /** Kept alive between songs so the AI model is only loaded once. */
   const workerRef = useRef<Worker | null>(null);
   const busy = useRef(false);
+  const onlineRef = useRef<AbortController | null>(null);
+  /** The song as loaded, kept so it can be processed again with another method. */
+  const sourceRef = useRef<Blob | null>(null);
   const originalRef = useRef<AudioBuffer | null>(null);
   const loadId = useRef(0);
   const name = song?.name ?? '';
@@ -101,6 +113,7 @@ export function Karaoke() {
     crashNotice = null;
     return () => {
       workerRef.current?.terminate();
+      onlineRef.current?.abort();
       localStorage.removeItem(PROCESSING_KEY);
     };
   }, []);
@@ -118,6 +131,8 @@ export function Karaoke() {
       busy.current = false;
       localStorage.removeItem(PROCESSING_KEY);
     }
+    onlineRef.current?.abort();
+    onlineRef.current = null;
     const id = ++loadId.current;
     setCapture(null);
     setSong(next);
@@ -132,7 +147,7 @@ export function Karaoke() {
     const name = file.name.replace(/\.[^.]+$/, '');
     const current = begin({ name, lyricsKey: name }, 'decoding');
     setSemitones(0);
-    void file.arrayBuffer().then((data) => current() && separate(data, current));
+    start(file, current);
   };
 
   const loadYouTube = async (e: FormEvent) => {
@@ -156,27 +171,66 @@ export function Karaoke() {
     }
     const title = decodeURIComponent(res.headers.get('X-Title') ?? '') || 'YouTube video';
     setSong({ name: title, lyricsKey: `yt:${id}`, artwork });
+    const data = await res.blob();
+    if (current()) start(data, current);
+  };
+
+  const onRecorded = (id: string, artwork: string) => (data: Blob, title: string) => {
+    start(data, begin({ name: title || 'YouTube video', lyricsKey: `yt:${id}`, artwork }, 'decoding'));
+  };
+
+  const start = (source: Blob, current: () => boolean) => {
+    sourceRef.current = source;
+    originalRef.current = null;
+    separate(source, method, current);
+  };
+
+  const separate = (source: Blob, using: Method, current: () => boolean) => {
+    if (using === 'online') void separateRemotely(source, current);
+    else if (originalRef.current) removeVocals(originalRef.current, using, current);
+    else void decodeAndRemove(source, using, current);
+  };
+
+  const decodeAndRemove = async (source: Blob, using: RemovalMethod, current: () => boolean) => {
     setStatus('decoding');
-    const data = await res.arrayBuffer();
-    if (current()) await separate(data, current);
-  };
-
-  const onRecorded = (id: string, artwork: string) => (data: ArrayBuffer, title: string) => {
-    const current = begin({ name: title || 'YouTube video', lyricsKey: `yt:${id}`, artwork }, 'decoding');
-    void separate(data, current);
-  };
-
-  const separate = async (data: ArrayBuffer, current: () => boolean) => {
     let decoded: AudioBuffer;
     try {
-      decoded = await decodeForModel(data);
+      decoded = await decodeForModel(await source.arrayBuffer());
     } catch {
       return current() && fail('This audio could not be decoded. Try MP3, WAV, M4A or OGG.');
     }
     if (!current()) return;
     if (decoded.duration > MAX_MINUTES * 60) return fail(`Please use a song shorter than ${MAX_MINUTES} minutes.`);
     originalRef.current = decoded;
-    removeVocals(decoded, method, current);
+    removeVocals(decoded, using, current);
+  };
+
+  /** The device only decodes the two finished stems, so it never holds more than two copies of the song. */
+  const separateRemotely = async (source: Blob, current: () => boolean) => {
+    const controller = new AbortController();
+    onlineRef.current = controller;
+    setStatus('separating');
+    setOnlineStage('uploading');
+    try {
+      const stems = await separateOnline(source, (stage) => current() && setOnlineStage(stage), controller.signal);
+      if (!current()) return;
+      setStatus('decoding');
+      const instrumental = await decodeForModel(stems.instrumental);
+      const original = await decodeForModel(stems.vocals);
+      if (!current()) return;
+      // Rebuilt from the stems rather than decoded from the upload, so it lines up with the instrumental.
+      for (let ch = 0; ch < 2; ch++) {
+        const mix = original.getChannelData(ch);
+        const inst = instrumental.getChannelData(ch);
+        for (let i = 0, n = Math.min(mix.length, inst.length); i < n; i++) mix[i] += inst[i];
+      }
+      onlineRef.current = null;
+      originalRef.current = original;
+      setTracks({ original, instrumental });
+      setStatus('ready');
+    } catch (e) {
+      if (current()) fail(e instanceof Error ? e.message : 'The online vocal remover failed.');
+    }
   };
 
   const removeVocals = (original: AudioBuffer, using: RemovalMethod, current: () => boolean) => {
@@ -212,11 +266,11 @@ export function Karaoke() {
     worker.postMessage(request, [left.buffer, right.buffer]);
   };
 
-  const changeMethod = (next: RemovalMethod) => {
+  const changeMethod = (next: Method) => {
     setMethod(next);
-    const original = originalRef.current;
-    if (!original || !song) return;
-    removeVocals(original, next, begin(song, 'separating'));
+    const source = sourceRef.current;
+    if (!source || !song || (next === method && status !== 'error')) return;
+    separate(source, next, begin(song, 'separating'));
   };
 
   const download = async () => {
@@ -238,6 +292,8 @@ export function Karaoke() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  const indeterminate = status === 'downloading' || (status === 'separating' && method === 'online');
+
   const seek = (t: number) => {
     player.seek(t);
     setTime(t);
@@ -251,7 +307,7 @@ export function Karaoke() {
     <section className="page karaoke-page">
       <header className="page-head">
         <h2>Karaoke</h2>
-        <p className="muted">Turn any song into a karaoke track. The lead vocal is removed on your device, and synced lyrics scroll along as you sing.</p>
+        <p className="muted">Turn any song into a karaoke track. The lead vocal is removed by AI, and synced lyrics scroll along as you sing.</p>
       </header>
 
       <div className="karaoke-grid">
@@ -265,7 +321,7 @@ export function Karaoke() {
             <label className="card dropzone">
               <input type="file" accept="audio/*" onChange={(e) => { const f = e.target.files?.[0]; if (f) loadFile(f); e.target.value = ''; }} />
               <span className="drop-title">{song && !song.artwork ? song.name : 'Upload a song'}</span>
-              <span className="muted small">MP3, WAV, M4A, OGG or FLAC up to {MAX_MINUTES} minutes. Nothing is uploaded.</span>
+              <span className="muted small">MP3, WAV, M4A, OGG or FLAC up to {MAX_MINUTES} minutes.{method === 'online' ? '' : ' Nothing is uploaded.'}</span>
             </label>
           ) : (
             <form className="card link-form karaoke-link" onSubmit={loadYouTube}>
@@ -295,13 +351,16 @@ export function Karaoke() {
           <div className="karaoke-method">
             <span className="muted small">Vocal removal</span>
             <div className="segmented">
-              <button className={method === 'ai' ? 'active' : ''} onClick={() => changeMethod('ai')}>AI (best)</button>
+              <button className={method === 'online' ? 'active' : ''} onClick={() => changeMethod('online')}>Online</button>
+              <button className={method === 'ai' ? 'active' : ''} onClick={() => changeMethod('ai')}>On device</button>
               <button className={method === 'stereo' ? 'active' : ''} onClick={() => changeMethod('stereo')}>Quick</button>
             </div>
             <span className="muted small">
-              {method === 'ai'
-                ? `Separates the voice with an AI model running on your device. The ${Math.round(MDX.bytes / 1e6)} MB model downloads once.`
-                : 'Instant, but only works when the singer is in the middle of a wide stereo mix.'}
+              {method === 'online'
+                ? 'The song is sent to a free public AI server (on Hugging Face), which removes the vocals in under a minute. Best for phones. It can be busy at times.'
+                : method === 'ai'
+                  ? `The same AI, running on your device: nothing is uploaded. The ${Math.round(MDX.bytes / 1e6)} MB model downloads once. Phones may run out of memory.`
+                  : 'Instant, but only works when the singer is in the middle of a wide stereo mix.'}
             </span>
           </div>
 
@@ -310,18 +369,19 @@ export function Karaoke() {
               <div className="row-between small">
                 <span>
                   {status === 'separating'
-                    ? progress.stage === 'model' ? 'Downloading the AI model (one time only)…' : 'Removing vocals…'
+                    ? method === 'online' ? ONLINE_STAGES[onlineStage]
+                      : progress.stage === 'model' ? 'Downloading the AI model (one time only)…' : 'Removing vocals…'
                     : status === 'downloading' ? 'Downloading from YouTube…' : 'Reading audio…'}
                 </span>
-                <span className="muted">{status === 'separating' ? `${Math.round(progress.value * 100)}%` : ''}</span>
+                <span className="muted">{status === 'separating' && method !== 'online' ? `${Math.round(progress.value * 100)}%` : ''}</span>
               </div>
               <div className="progress-track">
                 <div
-                  className={`progress-fill ${status === 'downloading' ? 'indeterminate' : ''}`}
-                  style={status === 'downloading' ? undefined : { width: `${status === 'decoding' ? 5 : progress.value * 100}%` }}
+                  className={`progress-fill ${indeterminate ? 'indeterminate' : ''}`}
+                  style={indeterminate ? undefined : { width: `${status === 'decoding' ? 5 : progress.value * 100}%` }}
                 />
               </div>
-              {status === 'separating' && progress.stage === 'separating' && progress.gpu === false && (
+              {status === 'separating' && method !== 'online' && progress.stage === 'separating' && progress.gpu === false && (
                 <span className="muted small">Your browser can't use the graphics card for this, so it runs on the processor and takes a few minutes.</span>
               )}
             </div>
