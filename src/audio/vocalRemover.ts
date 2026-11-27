@@ -20,10 +20,14 @@ const MONO_RATIO = 1e-3;
 /** 'ai' runs the separation model; 'stereo' removes whatever sits in the centre of the mix (fast, no download). */
 export type RemovalMethod = 'ai' | 'stereo';
 
-export type VocalRemovalRequest =
-  | { method: RemovalMethod; left: Float32Array; right: Float32Array; sampleRate: number }
-  /** Downloads and compiles the AI model ahead of time, so a song starts separating at once. */
-  | { method: 'warm' };
+export interface VocalRemovalRequest {
+  method: RemovalMethod;
+  left: Float32Array;
+  right: Float32Array;
+  sampleRate: number;
+  /** Spectrogram frames per AI model run; fewer use less memory, which phones need. */
+  chunkFrames: number;
+}
 
 export type VocalRemovalResponse =
   | { type: 'progress'; stage: 'model' | 'separating'; value: number; gpu?: boolean }
