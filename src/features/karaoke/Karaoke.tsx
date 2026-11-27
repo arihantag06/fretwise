@@ -12,6 +12,7 @@ import { MiniPlayer } from '../songs/MiniPlayer';
 import { youtubeId } from '../songs/youtube';
 import { fetchYouTubeAudio, wakeDownloadServer } from './downloadServer';
 import { TabCapture } from './TabCapture';
+import { loadInstrumental, saveInstrumental, songHash } from './resultCache';
 import { useKaraokePlayer } from './useKaraokePlayer';
 
 const MAX_MINUTES = 10;
@@ -104,8 +105,17 @@ export function Karaoke() {
   /** The song as loaded, kept so it can be processed again with another method. */
   const sourceRef = useRef<Blob | null>(null);
   const originalRef = useRef<AudioBuffer | null>(null);
+  /** Identifies the song file for the cache of AI results. */
+  const hashRef = useRef<string | null>(null);
   const loadId = useRef(0);
   const name = song?.name ?? '';
+
+  const getWorker = () => (workerRef.current ??= new Worker(new URL('../../audio/vocalRemover.worker.ts', import.meta.url), { type: 'module' }));
+
+  // The model downloads and compiles while a song is picked and decoded.
+  useEffect(() => {
+    if (method === 'ai') getWorker().postMessage({ method: 'warm' } satisfies VocalRemovalRequest);
+  }, [method]);
 
   const player = useKaraokePlayer(tracks, vocals, semitones);
   usePracticeTimer('karaoke', player.playing, () => ({ detail: name }));
@@ -184,12 +194,13 @@ export function Karaoke() {
   const start = (source: Blob, current: () => boolean) => {
     sourceRef.current = source;
     originalRef.current = null;
+    hashRef.current = null;
     separate(source, method, current);
   };
 
   const separate = (source: Blob, using: Method, current: () => boolean) => {
     if (using === 'online') void separateRemotely(source, current);
-    else if (originalRef.current) removeVocals(originalRef.current, using, current);
+    else if (originalRef.current) void removeVocals(originalRef.current, using, current);
     else void decodeAndRemove(source, using, current);
   };
 
@@ -197,14 +208,18 @@ export function Karaoke() {
     setStatus('decoding');
     let decoded: AudioBuffer;
     try {
-      decoded = await decodeForModel(await source.arrayBuffer());
+      const data = await source.arrayBuffer();
+      // Hashed first: decoding detaches the buffer.
+      const hash = await songHash(data);
+      decoded = await decodeForModel(data);
+      hashRef.current = hash;
     } catch {
       return current() && fail('This audio could not be decoded. Try MP3, WAV, M4A or OGG.');
     }
     if (!current()) return;
     if (decoded.duration > MAX_MINUTES * 60) return fail(`Please use a song shorter than ${MAX_MINUTES} minutes.`);
     originalRef.current = decoded;
-    removeVocals(decoded, using, current);
+    await removeVocals(decoded, using, current);
   };
 
   /** The device only decodes the two finished stems, so it never holds more than two copies of the song. */
@@ -247,11 +262,25 @@ export function Karaoke() {
     }
   };
 
-  const removeVocals = (original: AudioBuffer, using: RemovalMethod, current: () => boolean) => {
-    const worker = (workerRef.current ??= new Worker(new URL('../../audio/vocalRemover.worker.ts', import.meta.url), { type: 'module' }));
-    busy.current = true;
+  const showInstrumental = (original: AudioBuffer, left: Float32Array, right: Float32Array) => {
+    const instrumental = new AudioBuffer({ numberOfChannels: 2, length: original.length, sampleRate: original.sampleRate });
+    instrumental.copyToChannel(left as Float32Array<ArrayBuffer>, 0);
+    instrumental.copyToChannel(right as Float32Array<ArrayBuffer>, 1);
+    setTracks({ original, instrumental });
+    setStatus('ready');
+  };
+
+  const removeVocals = async (original: AudioBuffer, using: RemovalMethod, current: () => boolean) => {
     setStatus('separating');
     setProgress({ stage: 'separating', value: 0 });
+    const hash = using === 'ai' ? hashRef.current : null;
+    if (hash) {
+      const cached = await loadInstrumental(hash, original.length);
+      if (!current()) return;
+      if (cached) return showInstrumental(original, ...cached);
+    }
+    const worker = getWorker();
+    busy.current = true;
     worker.onmessage = (e: MessageEvent<VocalRemovalResponse>) => {
       if (!current()) return;
       const msg = e.data;
@@ -260,11 +289,8 @@ export function Karaoke() {
       localStorage.removeItem(PROCESSING_KEY);
       if (msg.type === 'mono') return fail(MONO_ERROR);
       if (msg.type === 'error') return fail(msg.message);
-      const instrumental = new AudioBuffer({ numberOfChannels: 2, length: original.length, sampleRate: original.sampleRate });
-      instrumental.copyToChannel(msg.left as Float32Array<ArrayBuffer>, 0);
-      instrumental.copyToChannel(msg.right as Float32Array<ArrayBuffer>, 1);
-      setTracks({ original, instrumental });
-      setStatus('ready');
+      showInstrumental(original, msg.left, msg.right);
+      if (hash) void saveInstrumental(hash, msg.left, msg.right);
     };
     worker.onerror = () => {
       busy.current = false;
@@ -275,7 +301,7 @@ export function Karaoke() {
     };
     const left = original.getChannelData(0).slice();
     const right = original.getChannelData(1).slice();
-    const request: VocalRemovalRequest = { method: using, left, right, sampleRate: original.sampleRate, chunkFrames: MDX.dimT };
+    const request: VocalRemovalRequest = { method: using, left, right, sampleRate: original.sampleRate };
     localStorage.setItem(PROCESSING_KEY, String(Date.now()));
     worker.postMessage(request, [left.buffer, right.buffer]);
   };

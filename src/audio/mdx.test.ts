@@ -2,8 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { MDX, chunkSpectrogram, chunkWaveform, fftMixed, separateInstrumental } from './mdx';
 
 describe('fftMixed', () => {
-  it('matches a direct DFT for lengths of 3·2^m', () => {
-    const n = 48;
+  it.each([48, 64, 384])('matches a direct DFT for length %i', (n) => {
     const x = Array.from({ length: n }, (_, i) => Math.sin(i * 0.7) + 0.3 * Math.cos(i * 2.1));
     const re = Float64Array.from(x);
     const im = new Float64Array(n);
