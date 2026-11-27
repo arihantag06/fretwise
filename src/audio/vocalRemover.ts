@@ -25,6 +25,8 @@ export interface VocalRemovalRequest {
   left: Float32Array;
   right: Float32Array;
   sampleRate: number;
+  /** Spectrogram frames per AI model run; fewer use less memory, which phones need. */
+  chunkFrames: number;
 }
 
 export type VocalRemovalResponse =

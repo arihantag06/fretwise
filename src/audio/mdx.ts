@@ -135,6 +135,9 @@ export function chunkWaveform(spec: Float32Array, length: number, { nFft, hop, d
 /**
  * Runs the model over the whole song in chunks. Each chunk is padded by nFft/2 on both sides and
  * that margin is dropped afterwards, so the edges of the STFT never reach the output.
+ *
+ * The instrumental is written over `left` and `right`, which are returned: phones run out of memory
+ * holding another full-length copy of the song.
  */
 export async function separateInstrumental(
   left: Float32Array,
@@ -148,25 +151,41 @@ export async function separateInstrumental(
   const chunk = hop * (dimT - 1);
   const step = chunk - 2 * trim;
   const length = left.length;
-  const padded = (src: Float32Array) => {
-    const out = new Float32Array(trim + Math.ceil(length / step) * step + trim);
-    out.set(src, trim);
-    return out;
-  };
-  const mixL = padded(left);
-  const mixR = padded(right);
-  const outL = new Float32Array(length);
-  const outR = new Float32Array(length);
+  // Chunks are copied out one at a time, with silence past either end, rather than padding the whole song.
+  const mixL = new Float32Array(chunk);
+  const mixR = new Float32Array(chunk);
+  // Each chunk starts `trim` samples before its output, where the previous chunk has already written
+  // the instrumental; the original samples there are kept aside.
+  const carryL = new Float32Array(trim);
+  const carryR = new Float32Array(trim);
   const chunks = Math.ceil(length / step);
   for (let c = 0; c < chunks; c++) {
     const start = c * step;
-    const spec = chunkSpectrogram(mixL.subarray(start, start + chunk), mixR.subarray(start, start + chunk), config);
+    for (let i = 0; i < chunk; i++) {
+      const j = start - trim + i;
+      if (j < 0 || j >= length) {
+        mixL[i] = 0;
+        mixR[i] = 0;
+      } else if (i < trim) {
+        mixL[i] = carryL[i];
+        mixR[i] = carryR[i];
+      } else {
+        mixL[i] = left[j];
+        mixR[i] = right[j];
+      }
+    }
+    const spec = chunkSpectrogram(mixL, mixR, config);
     const [l, r] = chunkWaveform(await run(spec), chunk, config);
+    for (let i = 0; i < trim; i++) {
+      const j = start + step - trim + i;
+      carryL[i] = j < length ? left[j] : 0;
+      carryR[i] = j < length ? right[j] : 0;
+    }
     for (let i = 0; i < step && start + i < length; i++) {
-      outL[start + i] = l[trim + i] * compensate;
-      outR[start + i] = r[trim + i] * compensate;
+      left[start + i] = l[trim + i] * compensate;
+      right[start + i] = r[trim + i] * compensate;
     }
     onProgress?.((c + 1) / chunks);
   }
-  return { left: outL, right: outR };
+  return { left, right };
 }

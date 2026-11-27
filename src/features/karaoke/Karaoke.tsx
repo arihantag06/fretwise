@@ -35,23 +35,50 @@ interface Song {
 
 const MONO_ERROR = 'This recording is mono, so the Quick method can\'t tell the voice from the instruments. Use the AI method instead.';
 
-/** Stereo at the model's sample rate, so the original and the instrumental line up sample for sample. */
-async function toModelFormat(buffer: AudioBuffer): Promise<AudioBuffer> {
-  if (buffer.sampleRate === MDX.sampleRate && buffer.numberOfChannels === 2) return buffer;
-  const offline = new OfflineAudioContext(2, Math.ceil(buffer.duration * MDX.sampleRate), MDX.sampleRate);
-  const source = offline.createBufferSource();
-  source.buffer = buffer;
-  source.connect(offline.destination);
-  source.start();
-  return offline.startRendering();
+/**
+ * Decodes to stereo at the model's sample rate, so the original and the instrumental line up sample
+ * for sample. A context at that rate resamples while decoding, which avoids holding a second
+ * full-length copy of the song: phones (iPhone Safari especially) kill the page when memory runs out.
+ */
+async function decodeForModel(data: ArrayBuffer): Promise<AudioBuffer> {
+  const decoded = await new OfflineAudioContext(2, 1, MDX.sampleRate).decodeAudioData(data);
+  if (decoded.numberOfChannels === 2) return decoded;
+  const stereo = new AudioBuffer({ numberOfChannels: 2, length: decoded.length, sampleRate: decoded.sampleRate });
+  stereo.copyToChannel(decoded.getChannelData(0), 0);
+  stereo.copyToChannel(decoded.getChannelData(decoded.numberOfChannels > 1 ? 1 : 0), 1);
+  return stereo;
 }
+
+/**
+ * Set while a song is processed. If it's still set when the page loads, the browser killed the page
+ * part-way (out of memory on phones) and reloaded it.
+ */
+const PROCESSING_KEY = 'fretwise.karaoke.processing';
+const CRASH_WINDOW_MS = 10 * 60 * 1000;
+
+function takeCrashNotice(): string | null {
+  const raw = localStorage.getItem(PROCESSING_KEY);
+  localStorage.removeItem(PROCESSING_KEY);
+  const at = Number(raw);
+  if (!at || Date.now() - at > CRASH_WINDOW_MS) return null;
+  return 'The page reloaded while making the last karaoke track, which usually means this device ran out of memory. Try a shorter song, or the Quick method, which needs less memory.';
+}
+
+let crashNotice = takeCrashNotice();
+
+/** Phones, tablets (iPadOS reports itself as a Mac with a touch screen) and devices with little memory. */
+const LOW_MEMORY = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)
+  || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent))
+  || ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) <= 4;
+/** Shorter model runs use a quarter of the memory, at a slight cost in separation quality. */
+const CHUNK_FRAMES = LOW_MEMORY ? 64 : MDX.dimT;
 export function Karaoke() {
   const [mode, setMode] = useState<'file' | 'youtube'>('file');
   const [link, setLink] = useState('');
   const [song, setSong] = useState<Song | null>(null);
   const [status, setStatus] = useState<Status>('idle');
   const [progress, setProgress] = useState<{ stage: 'model' | 'separating'; value: number; gpu?: boolean }>({ stage: 'separating', value: 0 });
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(() => crashNotice);
   const [tracks, setTracks] = useState<{ original: AudioBuffer; instrumental: AudioBuffer } | null>(null);
   const [vocals, setVocals] = useState(0);
   const [semitones, setSemitones] = useState(0);
@@ -70,7 +97,13 @@ export function Karaoke() {
   usePracticeTimer('karaoke', player.playing, () => ({ detail: name }));
   useAnimationFrame(() => setTime(player.position()), player.playing);
 
-  useEffect(() => () => workerRef.current?.terminate(), []);
+  useEffect(() => {
+    crashNotice = null;
+    return () => {
+      workerRef.current?.terminate();
+      localStorage.removeItem(PROCESSING_KEY);
+    };
+  }, []);
 
   const fail = (message: string) => {
     setError(message);
@@ -83,6 +116,7 @@ export function Karaoke() {
       workerRef.current?.terminate();
       workerRef.current = null;
       busy.current = false;
+      localStorage.removeItem(PROCESSING_KEY);
     }
     const id = ++loadId.current;
     setCapture(null);
@@ -135,14 +169,14 @@ export function Karaoke() {
   const separate = async (data: ArrayBuffer, current: () => boolean) => {
     let decoded: AudioBuffer;
     try {
-      decoded = await getAudioContext().decodeAudioData(data);
+      decoded = await decodeForModel(data);
     } catch {
       return current() && fail('This audio could not be decoded. Try MP3, WAV, M4A or OGG.');
     }
     if (!current()) return;
     if (decoded.duration > MAX_MINUTES * 60) return fail(`Please use a song shorter than ${MAX_MINUTES} minutes.`);
-    originalRef.current = await toModelFormat(decoded);
-    if (current()) removeVocals(originalRef.current, method, current);
+    originalRef.current = decoded;
+    removeVocals(decoded, method, current);
   };
 
   const removeVocals = (original: AudioBuffer, using: RemovalMethod, current: () => boolean) => {
@@ -155,6 +189,7 @@ export function Karaoke() {
       const msg = e.data;
       if (msg.type === 'progress') return setProgress({ stage: msg.stage, value: msg.value, gpu: msg.gpu });
       busy.current = false;
+      localStorage.removeItem(PROCESSING_KEY);
       if (msg.type === 'mono') return fail(MONO_ERROR);
       if (msg.type === 'error') return fail(msg.message);
       const instrumental = new AudioBuffer({ numberOfChannels: 2, length: original.length, sampleRate: original.sampleRate });
@@ -165,13 +200,15 @@ export function Karaoke() {
     };
     worker.onerror = () => {
       busy.current = false;
+      localStorage.removeItem(PROCESSING_KEY);
       worker.terminate();
       workerRef.current = null;
       fail('Removing the vocals failed. Try the Quick method instead.');
     };
     const left = original.getChannelData(0).slice();
     const right = original.getChannelData(1).slice();
-    const request: VocalRemovalRequest = { method: using, left, right, sampleRate: original.sampleRate };
+    const request: VocalRemovalRequest = { method: using, left, right, sampleRate: original.sampleRate, chunkFrames: CHUNK_FRAMES };
+    localStorage.setItem(PROCESSING_KEY, String(Date.now()));
     worker.postMessage(request, [left.buffer, right.buffer]);
   };
 
@@ -212,13 +249,13 @@ export function Karaoke() {
 
   return (
     <section className="page karaoke-page">
+      <header className="page-head">
+        <h2>Karaoke</h2>
+        <p className="muted">Turn any song into a karaoke track. The lead vocal is removed on your device, and synced lyrics scroll along as you sing.</p>
+      </header>
+
       <div className="karaoke-grid">
         <div className="karaoke-side">
-          <header className="page-head">
-            <h2>Karaoke</h2>
-            <p className="muted">Turn any song into a karaoke track. The lead vocal is removed on your device, and synced lyrics scroll along as you sing.</p>
-          </header>
-
           <div className="segmented">
             <button className={mode === 'file' ? 'active' : ''} onClick={() => setMode('file')}>Upload file</button>
             <button className={mode === 'youtube' ? 'active' : ''} onClick={() => setMode('youtube')}>YouTube link</button>
@@ -234,7 +271,7 @@ export function Karaoke() {
             <form className="card link-form karaoke-link" onSubmit={loadYouTube}>
               <input
                 type="url"
-                placeholder="Paste a YouTube link, e.g. https://www.youtube.com/watch?v=…"
+                placeholder="Paste a YouTube link"
                 value={link}
                 onChange={(e) => setLink(e.target.value)}
               />
@@ -290,56 +327,60 @@ export function Karaoke() {
             </div>
           )}
           {error && <p className="error">{error}</p>}
-
-          {tracks && (
-            <div className="card">
-              <div className="row-between">
-                <h3>Vocals</h3>
-                <span className="muted small">{vocals === 0 ? 'Removed' : `${Math.round(vocals * 100)}%`}</span>
-              </div>
-              <input
-                type="range" min={0} max={1} step={0.05} value={vocals}
-                onChange={(e) => setVocals(Number(e.target.value))} aria-label="Vocal level"
-              />
-              <div className="pill-row">
-                {VOCAL_PRESETS.map((p) => (
-                  <button key={p.value} className={`pill ${vocals === p.value ? 'active' : ''}`} onClick={() => setVocals(p.value)}>{p.label}</button>
-                ))}
-              </div>
-              {method === 'stereo' && (
-                <p className="muted small">
-                  Works best on studio recordings with the singer in the middle of the mix. Backing vocals and reverb that are spread wide may still come through.
-                </p>
-              )}
-            </div>
-          )}
-
-          {tracks && (
-            <div className="card">
-              <div className="row-between">
-                <h3>Key</h3>
-                <div className="transpose">
-                  <button className="btn btn-ghost btn-small" onClick={() => setSemitones(semitones - 1)} disabled={semitones <= -MAX_SEMITONES} aria-label="Lower the key">−</button>
-                  <span>{semitones > 0 ? `+${semitones}` : semitones}</span>
-                  <button className="btn btn-ghost btn-small" onClick={() => setSemitones(semitones + 1)} disabled={semitones >= MAX_SEMITONES} aria-label="Raise the key">+</button>
-                  {semitones !== 0 && <button className="btn btn-ghost btn-small" onClick={() => setSemitones(0)}>Reset</button>}
-                </div>
-              </div>
-              <p className="muted small">
-                {semitones === 0
-                  ? 'Move the song up or down in semitones to suit your voice. The speed stays the same.'
-                  : `Playing ${Math.abs(semitones)} semitone${Math.abs(semitones) === 1 ? '' : 's'} ${semitones > 0 ? 'higher' : 'lower'} than the original.`}
-              </p>
-              <button className="btn btn-ghost" onClick={() => void download()} disabled={exporting}>
-                {exporting ? 'Preparing…' : 'Download track (.wav)'}
-              </button>
-            </div>
-          )}
         </div>
 
-        {tracks && (
-          <div className="karaoke-lyrics result-panel">
-            <LyricsPanel songKey={song!.lyricsKey} title={name} duration={player.duration} currentTime={time} onSeek={seek} />
+        {tracks ? (
+          <div className="karaoke-main">
+            <div className="karaoke-controls">
+              <div className="card">
+                <div className="row-between">
+                  <h3>Vocals</h3>
+                  <span className="muted small">{vocals === 0 ? 'Removed' : `${Math.round(vocals * 100)}%`}</span>
+                </div>
+                <input
+                  type="range" min={0} max={1} step={0.05} value={vocals}
+                  onChange={(e) => setVocals(Number(e.target.value))} aria-label="Vocal level"
+                />
+                <div className="pill-row">
+                  {VOCAL_PRESETS.map((p) => (
+                    <button key={p.value} className={`pill ${vocals === p.value ? 'active' : ''}`} onClick={() => setVocals(p.value)}>{p.label}</button>
+                  ))}
+                </div>
+                {method === 'stereo' && (
+                  <p className="muted small karaoke-tip">
+                    Works best on studio recordings with the singer in the middle of the mix. Backing vocals and reverb that are spread wide may still come through.
+                  </p>
+                )}
+              </div>
+
+              <div className="card">
+                <div className="row-between">
+                  <h3>Key</h3>
+                  <div className="transpose">
+                    <button className="btn btn-ghost btn-small" onClick={() => setSemitones(semitones - 1)} disabled={semitones <= -MAX_SEMITONES} aria-label="Lower the key">−</button>
+                    <span>{semitones > 0 ? `+${semitones}` : semitones}</span>
+                    <button className="btn btn-ghost btn-small" onClick={() => setSemitones(semitones + 1)} disabled={semitones >= MAX_SEMITONES} aria-label="Raise the key">+</button>
+                    {semitones !== 0 && <button className="btn btn-ghost btn-small" onClick={() => setSemitones(0)}>Reset</button>}
+                  </div>
+                </div>
+                <p className={`muted small ${semitones === 0 ? 'karaoke-tip' : ''}`}>
+                  {semitones === 0
+                    ? 'Move the song up or down in semitones to suit your voice. The speed stays the same.'
+                    : `Playing ${Math.abs(semitones)} semitone${Math.abs(semitones) === 1 ? '' : 's'} ${semitones > 0 ? 'higher' : 'lower'} than the original.`}
+                </p>
+                <button className="btn btn-ghost" onClick={() => void download()} disabled={exporting}>
+                  {exporting ? 'Preparing…' : 'Download track (.wav)'}
+                </button>
+              </div>
+            </div>
+
+            <div className="karaoke-lyrics result-panel">
+              <LyricsPanel songKey={song!.lyricsKey} title={name} duration={player.duration} currentTime={time} onSeek={seek} />
+            </div>
+          </div>
+        ) : (
+          <div className="karaoke-main karaoke-empty">
+            Upload a song or paste a YouTube link. Vocal and key controls, and synced lyrics, appear here.
           </div>
         )}
       </div>
