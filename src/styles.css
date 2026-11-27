@@ -700,11 +700,6 @@ button.lyrics-result-info { cursor: pointer; }
 .karaoke-link { flex-wrap: wrap; }
 .karaoke-link input { flex: 1 1 12rem; }
 .karaoke-link > span { flex-basis: 100%; }
-.karaoke-server { display: flex; flex-direction: column; gap: var(--space-3); }
-.karaoke-server summary { cursor: pointer; font-weight: 600; }
-.karaoke-server p { margin: 0; }
-.karaoke-server .link-form { flex-wrap: wrap; }
-.karaoke-server .link-form input { flex: 1 1 12rem; }
 .karaoke-lyrics .lyric-line { font-size: var(--text-2xl); font-family: var(--font-display); }
 .karaoke-lyrics .lyric-line.active { color: var(--accent); }
 .sync-btn { width: 100%; min-height: 56px; font-size: var(--text-lg); box-shadow: var(--shadow); }

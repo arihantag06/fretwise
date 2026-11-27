@@ -1,6 +1,6 @@
 # YouTube download server for the deployed app (see server/ytServer.ts). On Render: New → Blueprint
-# → pick this repo. Then paste the service's https://….onrender.com address into
-# Karaoke → YouTube link → Home download server.
+# → pick this repo. The app uses https://fretwise-yt.onrender.com; for a service at another address,
+# set VITE_DOWNLOAD_SERVER when building the app.
 services:
   - type: web
     name: fretwise-yt

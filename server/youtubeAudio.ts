@@ -10,7 +10,7 @@ import type { Plugin } from 'vite';
 import { startWarp } from './warp.ts';
 
 const ROUTE = '/yt-audio';
-/** Answers without downloading anything, so the app can check that a home server is reachable. */
+/** Answers without downloading anything, so the app can check (and wake) the server. */
 const PING = `${ROUTE}/ping`;
 const CACHE_DIR = join(tmpdir(), 'fretwise-youtube');
 const MAX_SECONDS = 10 * 60;
@@ -171,7 +171,7 @@ const inFlight = new Map<string, Promise<Download>>();
 export function handleYouTubeAudio(req: IncomingMessage, res: ServerResponse): boolean {
   const url = new URL(req.url ?? '', 'http://localhost');
   if (url.pathname !== ROUTE && url.pathname !== PING) return false;
-  // A deployed copy of the app (e.g. on Vercel) fetches from a home server on another origin.
+  // A deployed copy of the app (e.g. on Vercel) fetches from this server on another origin.
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Expose-Headers', 'X-Title, Content-Length');
   const fail = (status: number, message: string) => {

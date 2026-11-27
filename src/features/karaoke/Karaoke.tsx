@@ -10,8 +10,7 @@ import { usePracticeTimer } from '../../store/practice';
 import { LyricsPanel } from '../songs/LyricsPanel';
 import { MiniPlayer } from '../songs/MiniPlayer';
 import { youtubeId } from '../songs/youtube';
-import { fetchYouTubeAudio } from './downloadServer';
-import { DownloadServerSettings } from './DownloadServerSettings';
+import { fetchYouTubeAudio, wakeDownloadServer } from './downloadServer';
 import { TabCapture } from './TabCapture';
 import { useKaraokePlayer } from './useKaraokePlayer';
 
@@ -158,8 +157,7 @@ export function Karaoke() {
     const artwork = `https://i.ytimg.com/vi/${id}/mqdefault.jpg`;
     const current = begin({ name: 'YouTube video', lyricsKey: `yt:${id}`, artwork }, 'downloading');
     setSemitones(0);
-    // Static hosts (e.g. Vercel) can't download unless a home server is set up; without one, the
-    // song is recorded from the tab instead.
+    // If the download server is down or blocked, the song is recorded from the tab instead.
     const res = await fetchYouTubeAudio(id);
     if (!current()) return;
     if (!res?.ok) {
@@ -314,7 +312,7 @@ export function Karaoke() {
         <div className="karaoke-side">
           <div className="segmented">
             <button className={mode === 'file' ? 'active' : ''} onClick={() => setMode('file')}>Upload file</button>
-            <button className={mode === 'youtube' ? 'active' : ''} onClick={() => setMode('youtube')}>YouTube link</button>
+            <button className={mode === 'youtube' ? 'active' : ''} onClick={() => { setMode('youtube'); wakeDownloadServer(); }}>YouTube link</button>
           </div>
 
           {mode === 'file' ? (
@@ -335,8 +333,6 @@ export function Karaoke() {
               <span className="muted small">Songs up to {MAX_MINUTES} minutes.</span>
             </form>
           )}
-
-          {mode === 'youtube' && !import.meta.env.DEV && <DownloadServerSettings />}
 
           {mode === 'youtube' && capture && (
             <TabCapture
@@ -371,7 +367,7 @@ export function Karaoke() {
                   {status === 'separating'
                     ? method === 'online' ? ONLINE_STAGES[onlineStage]
                       : progress.stage === 'model' ? 'Downloading the AI model (one time only)…' : 'Removing vocals…'
-                    : status === 'downloading' ? 'Downloading from YouTube…' : 'Reading audio…'}
+                    : status === 'downloading' ? 'Downloading from YouTube (can take up to a minute)…' : 'Reading audio…'}
                 </span>
                 <span className="muted">{status === 'separating' && method !== 'online' ? `${Math.round(progress.value * 100)}%` : ''}</span>
               </div>
