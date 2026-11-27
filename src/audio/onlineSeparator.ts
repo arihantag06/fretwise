@@ -2,13 +2,20 @@
  * Vocal removal on a free, public Hugging Face Space (a GPU server running the same MDX-Net model
  * the app runs locally), for phones that run out of memory doing it on the device.
  * https://huggingface.co/spaces/TheStinger/UVR5_UI
+ *
+ * Free GPU time is limited per network (about 2 minutes a day without a Hugging Face account), so
+ * callers need a fallback.
  */
 const SPACE = 'https://thestinger-uvr5-ui.hf.space';
-const ENDPOINT = `${SPACE}/gradio_api/call/mdxnet_separator`;
+const API_NAME = 'mdxnet_separator';
 const MODEL = 'UVR-MDX-NET-Inst_HQ_3.onnx';
 const TIMEOUT_MS = 5 * 60 * 1000;
 
-export type OnlineStage = 'uploading' | 'separating' | 'downloading';
+export type OnlineProgress =
+  | { stage: 'uploading' }
+  | { stage: 'queued'; position: number }
+  | { stage: 'separating' }
+  | { stage: 'downloading'; value: number };
 
 export interface OnlineStems {
   instrumental: ArrayBuffer;
@@ -20,6 +27,19 @@ interface FileData {
   orig_name?: string;
 }
 
+/** A message on Gradio's queue stream. */
+export interface QueueMessage {
+  msg: string;
+  rank?: number;
+  success?: boolean;
+  output?: { data?: unknown[]; error?: string | null; title?: string };
+}
+
+/** The free GPU time for this network is used up for the day. */
+export class QuotaError extends Error {}
+
+const UNAVAILABLE = 'The online vocal remover is unavailable right now.';
+
 /** The server only accepts files with an audio extension. */
 export function extension(type: string): string {
   const sub = type.split(';')[0].split('/')[1] ?? '';
@@ -30,42 +50,63 @@ export function extension(type: string): string {
   return /^(wav|flac|ogg|webm|opus)$/.test(sub) ? sub : 'mp3';
 }
 
-const UNAVAILABLE = 'The online vocal remover is unavailable right now. Try again later, or pick the AI or Quick method.';
-
-/** Reads the result of a Gradio call from its event stream, or throws the server's error. */
-export function parseResult(stream: string): FileData[] {
-  const events = stream.split(/\n\n+/).map((block) => ({
-    event: /^event: (.*)$/m.exec(block)?.[1],
-    data: /^data: (.*)$/m.exec(block)?.[1],
-  }));
-  const done = events.find((e) => e.event === 'complete');
-  if (done?.data) {
-    const files = JSON.parse(done.data) as unknown;
-    if (Array.isArray(files) && files.every((f) => typeof (f as FileData)?.url === 'string')) return files as FileData[];
+/** Reports progress for a queue message, and returns the output files once the job is done. */
+export function interpret(message: QueueMessage, onProgress: (p: OnlineProgress) => void): FileData[] | null {
+  if (message.msg === 'estimation') {
+    if (message.rank) onProgress({ stage: 'queued', position: message.rank });
+    return null;
   }
-  const failed = events.find((e) => e.event === 'error');
-  let message: unknown = null;
-  try { message = failed?.data ? JSON.parse(failed.data) : null; } catch { message = failed?.data; }
-  if (typeof message === 'string' && /quota/i.test(message)) {
-    throw new Error('The free online vocal remover has reached its usage limit for now. Try again later, or pick the AI or Quick method.');
+  if (message.msg === 'process_starts') {
+    onProgress({ stage: 'separating' });
+    return null;
   }
-  throw new Error(typeof message === 'string' && message ? `The online vocal remover failed: ${message}` : UNAVAILABLE);
+  if (message.msg !== 'process_completed') return null;
+  const output = message.output ?? {};
+  if (message.success && Array.isArray(output.data)) {
+    const files = output.data.filter((f): f is FileData => typeof (f as FileData | null)?.url === 'string');
+    if (files.length) return files;
+  }
+  const error = `${output.title ?? ''} ${output.error ?? ''}`;
+  if (/quota|limit/i.test(error)) throw new QuotaError('Today\'s free online AI time for your network is used up (Hugging Face allows a few songs a day).');
+  throw new Error(output.error ? `The online vocal remover failed (${output.error.replace(/\.$/, '')}).` : UNAVAILABLE);
 }
 
+/** Yields the JSON messages of a server-sent event stream. */
+async function* events(res: Response): AsyncGenerator<QueueMessage> {
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r/g, '');
+    let end;
+    while ((end = buffer.indexOf('\n\n')) >= 0) {
+      const data = /^data: ?(.*)$/m.exec(buffer.slice(0, end))?.[1];
+      buffer = buffer.slice(end + 2);
+      if (data) yield JSON.parse(data) as QueueMessage;
+    }
+  }
+}
+
+let fnIndex: Promise<number> | null = null;
+
 /** Lossless output keeps the stems the same length as each other, so they line up when mixed. */
-export async function separateOnline(song: Blob, onStage: (stage: OnlineStage) => void, signal: AbortSignal): Promise<OnlineStems> {
+export async function separateOnline(song: Blob, onProgress: (p: OnlineProgress) => void, signal: AbortSignal): Promise<OnlineStems> {
   // AbortSignal.any isn't in older iOS versions.
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  signal.addEventListener('abort', () => controller.abort(), { once: true });
+  const abort = () => controller.abort();
+  signal.addEventListener('abort', abort, { once: true });
   try {
-    return await run(song, onStage, signal, controller.signal);
+    return await run(song, onProgress, signal, controller.signal);
   } finally {
     clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
   }
 }
 
-async function run(song: Blob, onStage: (stage: OnlineStage) => void, signal: AbortSignal, timeout: AbortSignal): Promise<OnlineStems> {
+async function run(song: Blob, onProgress: (p: OnlineProgress) => void, signal: AbortSignal, timeout: AbortSignal): Promise<OnlineStems> {
   const request = async (url: string, init?: RequestInit) => {
     let res: Response;
     try {
@@ -78,25 +119,64 @@ async function run(song: Blob, onStage: (stage: OnlineStage) => void, signal: Ab
     return res;
   };
 
-  onStage('uploading');
+  onProgress({ stage: 'uploading' });
+  fnIndex ??= request(`${SPACE}/config`)
+    .then((res) => res.json() as Promise<{ dependencies: { id: number; api_name?: string }[] }>)
+    .then(({ dependencies }) => {
+      const fn = dependencies.find((d) => d.api_name === API_NAME);
+      if (!fn) throw new Error(UNAVAILABLE);
+      return fn.id;
+    })
+    .catch((e: unknown) => { fnIndex = null; throw e; });
   const form = new FormData();
   form.append('files', song, `song.${extension(song.type)}`);
-  const [path] = (await (await request(`${SPACE}/gradio_api/upload`, { method: 'POST', body: form })).json()) as string[];
+  const [fn, [path]] = await Promise.all([
+    fnIndex,
+    request(`${SPACE}/gradio_api/upload`, { method: 'POST', body: form }).then((res) => res.json() as Promise<string[]>),
+  ]);
 
-  onStage('separating');
+  // The queue reports the place in line and the real error (e.g. quota), unlike the simpler call API.
+  const session = Math.random().toString(36).slice(2, 13);
   const input = { path, meta: { _type: 'gradio.FileData' } };
-  const call = await request(ENDPOINT, {
+  await request(`${SPACE}/gradio_api/queue/join`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ data: [input, MODEL, 'flac', 1024, 256, true, 0.25, 1, 0.9, 0.7, ''] }),
+    body: JSON.stringify({
+      data: [input, MODEL, 'flac', 1024, 256, true, 0.25, 1, 0.9, 0.7, ''],
+      fn_index: fn,
+      session_hash: session,
+      event_data: null,
+      trigger_id: null,
+    }),
   });
-  const { event_id } = (await call.json()) as { event_id: string };
-  const files = parseResult(await (await request(`${ENDPOINT}/${event_id}`)).text());
-  const instrumental = files.find((f) => /instrumental/i.test(f.orig_name ?? f.url));
-  const vocals = files.find((f) => /vocals/i.test(f.orig_name ?? f.url));
+  let files: FileData[] | null = null;
+  for await (const message of events(await request(`${SPACE}/gradio_api/queue/data?session_hash=${session}`))) {
+    files = interpret(message, onProgress);
+    if (files) break;
+  }
+  const instrumental = files?.find((f) => /instrumental/i.test(f.orig_name ?? f.url));
+  const vocals = files?.find((f) => /vocals/i.test(f.orig_name ?? f.url));
   if (!instrumental || !vocals) throw new Error(UNAVAILABLE);
 
-  onStage('downloading');
-  const [a, b] = await Promise.all([request(instrumental.url), request(vocals.url)]);
-  return { instrumental: await a.arrayBuffer(), vocals: await b.arrayBuffer() };
+  onProgress({ stage: 'downloading', value: 0 });
+  const responses = await Promise.all([request(instrumental.url), request(vocals.url)]);
+  const total = responses.reduce((sum, res) => sum + Number(res.headers.get('Content-Length') ?? 0), 0);
+  let loaded = 0;
+  const [a, b] = await Promise.all(responses.map(async (res) => {
+    if (!res.body || !total) return res.arrayBuffer();
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      loaded += value.length;
+      onProgress({ stage: 'downloading', value: Math.min(1, loaded / total) });
+    }
+    const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+    let offset = 0;
+    for (const c of chunks) { out.set(c, offset); offset += c.length; }
+    return out.buffer;
+  }));
+  return { instrumental: a, vocals: b };
 }

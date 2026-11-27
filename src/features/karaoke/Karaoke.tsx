@@ -2,7 +2,7 @@ import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { getAudioContext } from '../../audio/context';
 import { useAnimationFrame } from '../../audio/useMicrophone';
 import { MDX } from '../../audio/mdx';
-import { type OnlineStage, separateOnline } from '../../audio/onlineSeparator';
+import { type OnlineProgress, separateOnline } from '../../audio/onlineSeparator';
 import { renderMix } from '../../audio/pitchShiftNode';
 import { type RemovalMethod, type VocalRemovalRequest, type VocalRemovalResponse } from '../../audio/vocalRemover';
 import { encodeWav } from '../../audio/wav';
@@ -27,11 +27,12 @@ const VOCAL_PRESETS = [
 type Status = 'idle' | 'downloading' | 'decoding' | 'separating' | 'ready' | 'error';
 type Method = RemovalMethod | 'online';
 
-const ONLINE_STAGES: Record<OnlineStage, string> = {
-  uploading: 'Uploading the song…',
-  separating: 'Removing vocals on the server (usually under a minute)…',
-  downloading: 'Downloading the karaoke track…',
-};
+function describeOnline(p: OnlineProgress): string {
+  if (p.stage === 'uploading') return 'Uploading the song…';
+  if (p.stage === 'queued') return `Waiting in line on the server (${p.position} ahead)…`;
+  if (p.stage === 'separating') return 'Removing vocals on the server (usually under a minute)…';
+  return 'Downloading the karaoke track…';
+}
 
 interface Song {
   name: string;
@@ -40,7 +41,7 @@ interface Song {
   artwork?: string;
 }
 
-const MONO_ERROR = 'This recording is mono, so the Quick method can\'t tell the voice from the instruments. Use the AI method instead.';
+const MONO_ERROR = 'This recording is mono, so the Quick method can\'t tell the voice from the instruments. Use the Online method instead.';
 
 /**
  * Decodes to stereo at the model's sample rate, so the original and the instrumental line up sample
@@ -77,8 +78,8 @@ let crashNotice = takeCrashNotice();
 const LOW_MEMORY = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)
   || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent))
   || ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) <= 4;
-/** Shorter model runs use a quarter of the memory, at a slight cost in separation quality. */
-const CHUNK_FRAMES = LOW_MEMORY ? 64 : MDX.dimT;
+/** Running the AI locally makes phones run out of memory and reload the page. */
+const ON_DEVICE = !LOW_MEMORY;
 export function Karaoke() {
   const [mode, setMode] = useState<'file' | 'youtube'>('file');
   const [link, setLink] = useState('');
@@ -91,8 +92,10 @@ export function Karaoke() {
   const [semitones, setSemitones] = useState(0);
   const [exporting, setExporting] = useState(false);
   const [time, setTime] = useState(0);
-  const [method, setMethod] = useState<Method>(LOW_MEMORY ? 'online' : 'ai');
-  const [onlineStage, setOnlineStage] = useState<OnlineStage>('uploading');
+  const [method, setMethod] = useState<Method>(ON_DEVICE ? 'ai' : 'online');
+  const [online, setOnline] = useState<OnlineProgress>({ stage: 'uploading' });
+  /** Why the song was made with another method than the one picked. */
+  const [notice, setNotice] = useState<string | null>(null);
   const [capture, setCapture] = useState<{ id: string; artwork: string; reason?: string } | null>(null);
   /** Kept alive between songs so the AI model is only loaded once. */
   const workerRef = useRef<Worker | null>(null);
@@ -137,6 +140,7 @@ export function Karaoke() {
     setSong(next);
     setTracks(null);
     setError(null);
+    setNotice(null);
     setTime(0);
     setStatus(status);
     return () => loadId.current === id;
@@ -208,13 +212,19 @@ export function Karaoke() {
     const controller = new AbortController();
     onlineRef.current = controller;
     setStatus('separating');
-    setOnlineStage('uploading');
+    setOnline({ stage: 'uploading' });
     try {
-      const stems = await separateOnline(source, (stage) => current() && setOnlineStage(stage), controller.signal);
+      const stems = await separateOnline(source, (p) => current() && setOnline(p), controller.signal);
       if (!current()) return;
       setStatus('decoding');
-      const instrumental = await decodeForModel(stems.instrumental);
-      const original = await decodeForModel(stems.vocals);
+      let instrumental: AudioBuffer;
+      let original: AudioBuffer;
+      try {
+        instrumental = await decodeForModel(stems.instrumental);
+        original = await decodeForModel(stems.vocals);
+      } catch {
+        throw new Error('The online result could not be read on this device.');
+      }
       if (!current()) return;
       // Rebuilt from the stems rather than decoded from the upload, so it lines up with the instrumental.
       for (let ch = 0; ch < 2; ch++) {
@@ -227,7 +237,13 @@ export function Karaoke() {
       setTracks({ original, instrumental });
       setStatus('ready');
     } catch (e) {
-      if (current()) fail(e instanceof Error ? e.message : 'The online vocal remover failed.');
+      if (!current()) return;
+      onlineRef.current = null;
+      // Something is better than nothing: Quick works on any device, with no server.
+      const reason = e instanceof Error ? e.message : 'The online vocal remover failed.';
+      setNotice(`${reason} Made a Quick karaoke track instead, which removes less of the voice. Pick Online to try again later.`);
+      setMethod('stereo');
+      separate(source, 'stereo', current);
     }
   };
 
@@ -259,7 +275,7 @@ export function Karaoke() {
     };
     const left = original.getChannelData(0).slice();
     const right = original.getChannelData(1).slice();
-    const request: VocalRemovalRequest = { method: using, left, right, sampleRate: original.sampleRate, chunkFrames: CHUNK_FRAMES };
+    const request: VocalRemovalRequest = { method: using, left, right, sampleRate: original.sampleRate, chunkFrames: MDX.dimT };
     localStorage.setItem(PROCESSING_KEY, String(Date.now()));
     worker.postMessage(request, [left.buffer, right.buffer]);
   };
@@ -290,7 +306,9 @@ export function Karaoke() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const indeterminate = status === 'downloading' || (status === 'separating' && method === 'online');
+  const onlineBusy = status === 'separating' && method === 'online';
+  const fraction = onlineBusy ? (online.stage === 'downloading' ? online.value : null) : progress.value;
+  const indeterminate = status === 'downloading' || (onlineBusy && fraction === null);
 
   const seek = (t: number) => {
     player.seek(t);
@@ -348,36 +366,38 @@ export function Karaoke() {
             <span className="muted small">Vocal removal</span>
             <div className="segmented">
               <button className={method === 'online' ? 'active' : ''} onClick={() => changeMethod('online')}>Online</button>
-              <button className={method === 'ai' ? 'active' : ''} onClick={() => changeMethod('ai')}>On device</button>
+              {ON_DEVICE && <button className={method === 'ai' ? 'active' : ''} onClick={() => changeMethod('ai')}>On device</button>}
               <button className={method === 'stereo' ? 'active' : ''} onClick={() => changeMethod('stereo')}>Quick</button>
             </div>
             <span className="muted small">
               {method === 'online'
-                ? 'The song is sent to a free public AI server (on Hugging Face), which removes the vocals in under a minute. Best for phones. It can be busy at times.'
+                ? 'The song is sent to a free public AI server (on Hugging Face), which removes the vocals in under a minute. Free use is limited to a few songs a day per network.'
                 : method === 'ai'
-                  ? `The same AI, running on your device: nothing is uploaded. The ${Math.round(MDX.bytes / 1e6)} MB model downloads once. Phones may run out of memory.`
-                  : 'Instant, but only works when the singer is in the middle of a wide stereo mix.'}
+                  ? `The same AI, running on your device: nothing is uploaded. The ${Math.round(MDX.bytes / 1e6)} MB model downloads once.`
+                  : 'Instant and works offline, but only removes a singer who is in the middle of a wide stereo mix.'}
             </span>
           </div>
+          {notice && <p className="karaoke-notice small">{notice}</p>}
 
           {(status === 'downloading' || status === 'decoding' || status === 'separating') && (
             <div className="card">
               <div className="row-between small">
                 <span>
                   {status === 'separating'
-                    ? method === 'online' ? ONLINE_STAGES[onlineStage]
+                    ? onlineBusy ? describeOnline(online)
                       : progress.stage === 'model' ? 'Downloading the AI model (one time only)…' : 'Removing vocals…'
                     : status === 'downloading' ? 'Downloading from YouTube (can take up to a minute)…' : 'Reading audio…'}
                 </span>
-                <span className="muted">{status === 'separating' && method !== 'online' ? `${Math.round(progress.value * 100)}%` : ''}</span>
+                <span className="muted">{status === 'separating' && fraction !== null ? `${Math.round(fraction * 100)}%` : ''}</span>
               </div>
               <div className="progress-track">
                 <div
                   className={`progress-fill ${indeterminate ? 'indeterminate' : ''}`}
-                  style={indeterminate ? undefined : { width: `${status === 'decoding' ? 5 : progress.value * 100}%` }}
+                  style={indeterminate ? undefined : { width: `${status === 'decoding' ? 5 : (fraction ?? 0) * 100}%` }}
                 />
               </div>
-              {status === 'separating' && method !== 'online' && progress.stage === 'separating' && progress.gpu === false && (
+              {onlineBusy && <span className="muted small">Keep this page open until it finishes.</span>}
+              {status === 'separating' && !onlineBusy && progress.stage === 'separating' && progress.gpu === false && (
                 <span className="muted small">Your browser can't use the graphics card for this, so it runs on the processor and takes a few minutes.</span>
               )}
             </div>
