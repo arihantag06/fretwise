@@ -80,6 +80,9 @@ self.onmessage = async (e: MessageEvent<VocalRemovalRequest>) => {
     }
     post({ type: 'done', left: out.left, right: out.right }, [out.left.buffer, out.right.buffer]);
   } catch (err) {
-    post({ type: 'error', message: err instanceof Error ? err.message : 'Removing the vocals failed.' });
+    const onGpu = method === 'ai' && (await session?.catch(() => null))?.gpu === true;
+    // A lost GPU device can't be reused; the page retries in a fresh worker.
+    if (method === 'ai') session = null;
+    post({ type: 'error', message: err instanceof Error ? err.message : 'Removing the vocals failed.', gpu: onGpu });
   }
 };

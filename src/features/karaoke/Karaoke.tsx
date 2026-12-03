@@ -86,6 +86,8 @@ const LOW_MEMORY = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)
   || ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) <= 4;
 /** Running the AI locally makes phones run out of memory and reload the page. */
 const ON_DEVICE = !LOW_MEMORY;
+/** A quarter of the usual model run, for GPUs that fail on full-size runs. */
+const SMALL_CHUNK_FRAMES = 64;
 export function Karaoke() {
   const [mode, setMode] = useState<'file' | 'youtube'>('file');
   const [link, setLink] = useState('');
@@ -253,7 +255,26 @@ export function Karaoke() {
     }
   };
 
-  const removeVocals = (original: AudioBuffer, using: RemovalMethod, current: () => boolean) => {
+  /**
+   * On some laptops (often Windows with integrated graphics) the GPU driver resets mid-song, because
+   * one model run takes too long or needs too much memory. Shorter runs usually get through; if not,
+   * the song is made online instead.
+   */
+  const recoverFromGpu = (original: AudioBuffer, chunkFrames: number, current: () => boolean) => {
+    workerRef.current?.terminate();
+    workerRef.current = null;
+    if (chunkFrames > SMALL_CHUNK_FRAMES) {
+      setNotice('Your graphics card stopped part-way, so the AI went over the song again in smaller steps.');
+      return removeVocals(original, 'ai', current, SMALL_CHUNK_FRAMES);
+    }
+    const source = sourceRef.current;
+    if (!source) return fail('Your graphics card couldn\'t finish removing the vocals. Try the Online or Quick method.');
+    setNotice('Your graphics card couldn\'t finish removing the vocals, so the song is being made online instead.');
+    setMethod('online');
+    separate(source, 'online', current);
+  };
+
+  const removeVocals = (original: AudioBuffer, using: RemovalMethod, current: () => boolean, chunkFrames = MDX.dimT) => {
     const worker = (workerRef.current ??= new Worker(new URL('../../audio/vocalRemover.worker.ts', import.meta.url), { type: 'module' }));
     busy.current = true;
     setStatus('separating');
@@ -265,7 +286,10 @@ export function Karaoke() {
       busy.current = false;
       localStorage.removeItem(PROCESSING_KEY);
       if (msg.type === 'mono') return fail(MONO_ERROR);
-      if (msg.type === 'error') return fail(msg.message);
+      if (msg.type === 'error') {
+        if (using === 'ai' && msg.gpu) return recoverFromGpu(original, chunkFrames, current);
+        return fail(using === 'ai' ? 'Removing the vocals failed. Try the Online or Quick method.' : msg.message);
+      }
       const instrumental = new AudioBuffer({ numberOfChannels: 2, length: original.length, sampleRate: original.sampleRate });
       instrumental.copyToChannel(msg.left as Float32Array<ArrayBuffer>, 0);
       instrumental.copyToChannel(msg.right as Float32Array<ArrayBuffer>, 1);
@@ -281,7 +305,7 @@ export function Karaoke() {
     };
     const left = original.getChannelData(0).slice();
     const right = original.getChannelData(1).slice();
-    const request: VocalRemovalRequest = { method: using, left, right, sampleRate: original.sampleRate, chunkFrames: MDX.dimT };
+    const request: VocalRemovalRequest = { method: using, left, right, sampleRate: original.sampleRate, chunkFrames };
     localStorage.setItem(PROCESSING_KEY, String(Date.now()));
     worker.postMessage(request, [left.buffer, right.buffer]);
   };

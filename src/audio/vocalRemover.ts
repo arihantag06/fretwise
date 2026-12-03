@@ -32,7 +32,8 @@ export interface VocalRemovalRequest {
 export type VocalRemovalResponse =
   | { type: 'progress'; stage: 'model' | 'separating'; value: number; gpu?: boolean }
   | { type: 'mono' }
-  | { type: 'error'; message: string }
+  /** `gpu` is set when the AI failed on the graphics card, which may work with smaller chunks. */
+  | { type: 'error'; message: string; gpu?: boolean }
   | { type: 'done'; left: Float32Array; right: Float32Array };
 
 export function isEffectivelyMono(left: Float32Array, right: Float32Array) {
